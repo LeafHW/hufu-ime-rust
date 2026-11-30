@@ -51,13 +51,14 @@ jobs:
           if ($env:TARGET -like '*-gnu') {
             $system = if ($env:TARGET -like 'i686*') { 'mingw32' } else { 'mingw64' }
             $compiler = Join-Path '${{ steps.msys.outputs.msys2-location }}' "$system/bin/gcc.exe"
-            $gcc = (& $compiler -print-libgcc-file-name).Trim()
-            $mingw = (& $compiler -print-file-name=libkernel32.a).Trim()
-            if (!(Test-Path $gcc) -or !(Test-Path $mingw)) { throw "Missing GNU libraries: $gcc / $mingw" }
-            $sysroot = rustc +1.100.0 --print sysroot
-            $env:PATH = "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin;$env:PATH"
-            "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin" >> $env:GITHUB_PATH
-            $env:RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -L native=$(Split-Path $gcc) -L native=$(Split-Path $mingw)"
+            $bin = Split-Path $compiler
+            $env:PATH = "$bin;$env:PATH"
+            $bin >> $env:GITHUB_PATH
+            $driverVariable = 'CARGO_TARGET_' + $env:TARGET.Replace('-', '_').ToUpperInvariant() + '_LINKER'
+            [Environment]::SetEnvironmentVariable($driverVariable, $compiler, 'Process')
+            "$driverVariable=$compiler" >> $env:GITHUB_ENV
+            $env:RUSTFLAGS = '-C linker-flavor=gcc -C link-self-contained=no'
+            & $compiler --version
             "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
           }
           cargo +1.100.0 build --release --locked --target $env:TARGET -p hufu-tsf --features issue23-regression
