@@ -1872,3 +1872,8 @@ extern "system" fn hufu_test_skin_hot() -> i32 {
     }
     1
 }
+
+#[cfg(feature = "issue23-regression")]
+fn isolated_component_test() -> bool {
+    std::env::var_os("HUFU_ISSUE23_PRIVATE_DESKTOP").is_some()
+}

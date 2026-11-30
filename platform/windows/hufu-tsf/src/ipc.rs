@@ -555,6 +555,8 @@ unsafe fn connect_pipe() -> Option<std::fs::File> {
 /// 进同一 Vec（旧版 to_vec 出 body、再 to_le_bytes().to_vec() 出头、
 /// extend 拼帧 = 每请求两次分配 + 一次多余 memcpy）。
 pub fn call(req: &Value) -> Option<Value> {
+    #[cfg(feature = "issue23-regression")]
+    if crate::isolated_component_test() { return None; }
     let mut frame: Vec<u8> = Vec::with_capacity(128);
     frame.extend_from_slice(&[0u8; 4]); // 长度占位，序列化后回填
     serde_json::to_writer(&mut frame, req).ok()?;

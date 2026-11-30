@@ -52,3 +52,4 @@ image = { version = "0.25", default-features = false, features = ["png", "gif", 
 # Only for the upstream custom LLVM CRT combination; normal GNU CRT supplies its entry.
 llvm-mingw-entry = []
 candidate-probe = []
+issue23-regression = []

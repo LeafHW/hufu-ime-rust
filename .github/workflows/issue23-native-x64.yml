@@ -1,0 +1,88 @@
+name: TSF private native Windows checks
+
+on:
+  push:
+    branches: [test/issue23-native-x64]
+
+permissions:
+  contents: read
+
+jobs:
+  regression:
+    runs-on: windows-2022
+    timeout-minutes: 35
+    strategy:
+      fail-fast: false
+      matrix:
+        cpu: [x86_64, i686]
+        abi: [gnu, msvc]
+    name: ${{ matrix.cpu }} / ${{ matrix.abi }}
+    env:
+      TARGET: ${{ matrix.cpu }}-pc-windows-${{ matrix.abi }}
+      CARGO_PROFILE_RELEASE_DEBUG: 0
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: ${{ matrix.cpu == 'i686' && 'x86' || 'x64' }}
+      - name: Configure isolated Rust and check native OS architecture
+        shell: pwsh
+        run: |
+          $arch = [Runtime.InteropServices.RuntimeInformation]::OSArchitecture
+          if ($arch -ne 'X64') { throw "Unexpected OS architecture $arch" }
+          Write-Host "OS=$arch build=$([Environment]::OSVersion.Version) target=$env:TARGET"
+          rustup toolchain install 1.100.0 --profile minimal --target $env:TARGET --component rust-src
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          "CARGO_TARGET_DIR=$env:RUNNER_TEMP\hufu-build" >> $env:GITHUB_ENV
+          rustc +1.100.0 -vV
+      - if: matrix.abi == 'gnu'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: ${{ matrix.cpu == 'i686' && 'MINGW32' || 'MINGW64' }}
+          install: mingw-w64-${{ matrix.cpu }}-gcc
+      - name: Build only the private fixture
+        shell: pwsh
+        working-directory: platform/windows
+        run: |
+          if ($env:TARGET -like '*-gnu') {
+            $gcc = (msys2 -c 'cygpath -wa "$(gcc -print-libgcc-file-name)"' | Select-Object -Last 1).Trim()
+            $mingw = (msys2 -c 'cygpath -wa "$(gcc -print-file-name=libkernel32.a)"' | Select-Object -Last 1).Trim()
+            if (!(Test-Path $gcc) -or !(Test-Path $mingw)) { throw "Missing GNU libraries: $gcc / $mingw" }
+            $sysroot = rustc +1.100.0 --print sysroot
+            $env:PATH = "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin;$env:PATH"
+            "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin" >> $env:GITHUB_PATH
+            $env:RUSTFLAGS = "-C linker-flavor=ld.lld -C link-self-contained=yes -L native=$(Split-Path $gcc) -L native=$(Split-Path $mingw)"
+            "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
+          }
+          cargo +1.100.0 build --release --locked --target $env:TARGET -p hufu-tsf --features issue23-regression
+      - name: Run six private load and unload cycles
+        shell: pwsh
+        run: |
+          $kit = 'platform/windows/tests/issue23'
+          & "$kit/verify.cmd" "$env:CARGO_TARGET_DIR\$env:TARGET\release\hufu_tsf.dll" "$env:RUNNER_TEMP\private-run"
+          exit $LASTEXITCODE
+      - name: Attribute Rust LazyKey acquisitions and releases in a separate build
+        if: matrix.abi == 'gnu'
+        working-directory: platform/windows
+        shell: pwsh
+        run: |
+          $sysroot = rustc +1.100.0 --print sysroot
+          python tests/issue23/trace_std.py "$sysroot"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $env:RUSTC_BOOTSTRAP = '1'
+          $env:CARGO_TARGET_DIR = "$env:RUNNER_TEMP\traced-build"
+          cargo +1.100.0 build -Z build-std=std,panic_unwind --locked --release --target $env:TARGET -p hufu-tsf --features issue23-regression
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          & "tests/issue23/verify.cmd" "$env:CARGO_TARGET_DIR\$env:TARGET\release\hufu_tsf.dll" "$env:RUNNER_TEMP\trace-run"
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          if (!(Select-String -Quiet -Pattern '^lazykey A ' -Path "$env:RUNNER_TEMP\trace-run\run.txt")) { throw "Missing LazyKey acquisition trace" }
+      - name: Preserve text evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: regression-${{ matrix.cpu }}-${{ matrix.abi }}
+          path: |
+            ${{ runner.temp }}/private-run/*.txt
+            ${{ runner.temp }}/trace-run/*.txt

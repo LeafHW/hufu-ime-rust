@@ -96,3 +96,63 @@ impl Mailbox {
         }
     }
 }
+
+// Linked only into the private regression DLL.
+#[cfg(feature = "issue23-regression")]
+#[no_mangle]
+unsafe extern "system" fn hufu_issue23_component_test(rejecting_manager: *mut std::ffi::c_void) -> u32 {
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+    use windows::core::Interface;
+    use windows::Win32::UI::TextServices::ITfLangBarItemMgr;
+
+    let Some(manager) = ITfLangBarItemMgr::from_raw_borrowed(&rejecting_manager) else { return 1 };
+    if crate::langbar::install(manager).is_ok() || post(MODE_SYNC, false) { return 2; }
+
+    let Some(first) = Mailbox::new() else { return 3 };
+    let Some(second) = Mailbox::new() else { return 4 };
+    // Exercise actual owner-thread dispatch of a deferred update. No service,
+    // compartment, conversion engine or named pipe is attached to this station.
+    if !post(DEFER, true) { return 5; }
+    let mut msg = MSG::default();
+    if !PeekMessageW(&mut msg, None, DEFER, DEFER, PM_REMOVE).as_bool() ||
+        msg.wParam.0 != second.id { return 6; }
+    let second_hwnd = msg.hwnd;
+    DispatchMessageW(&msg);
+    second.close();
+    if IsWindow(second_hwnd).as_bool() || !post(MODE_SYNC, false) { return 7; }
+    if !PeekMessageW(&mut msg, None, MODE_SYNC, MODE_SYNC, PM_REMOVE).as_bool() ||
+        msg.wParam.0 != first.id { return 8; }
+    let first_hwnd = msg.hwnd;
+    DispatchMessageW(&msg);
+    first.close();
+    if IsWindow(first_hwnd).as_bool() || post(MODE_SYNC, false) { return 9; }
+
+    // A worker posts while its window is still live; leave that message pending
+    // across orderly close, and verify that no new target can be selected.
+    let Some(pending) = Mailbox::new() else { return 10 };
+    let (tx, rx) = mpsc::channel();
+    crate::module_lifetime::spawn_ipc(move || { let _ = tx.send(post(MODE_SYNC, false)); });
+    if rx.recv_timeout(Duration::from_secs(5)) != Ok(true) { return 11; }
+    pending.close();
+    if post(MODE_SYNC, false) { return 12; }
+    while PeekMessageW(&mut msg, None, MODE_SYNC, MODE_SYNC, PM_REMOVE).as_bool() {
+        DispatchMessageW(&msg);
+    }
+
+    // End the owning GUI thread without normal mailbox teardown, keeping the
+    // host's outer load reference throughout. Wait for actual target withdrawal.
+    if std::thread::spawn(|| Mailbox::new().is_some()).join().ok() != Some(true) { return 13; }
+    let until = Instant::now() + Duration::from_secs(5);
+    while !TARGETS.lock().unwrap_or_else(|p| p.into_inner()).is_empty() {
+        if Instant::now() >= until { return 14; }
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    0
+}
+
+#[cfg(feature = "issue23-regression")]
+#[no_mangle]
+extern "system" fn hufu_issue23_published_targets() -> usize {
+    TARGETS.lock().unwrap_or_else(|p| p.into_inner()).len()
+}

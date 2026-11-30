@@ -1232,11 +1232,17 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
                 perr,
                 std::time::SystemTime::now()
             );
+            #[cfg(feature = "issue23-regression")]
+            let write_diagnostic = !crate::isolated_component_test();
+            #[cfg(not(feature = "issue23-regression"))]
+            let write_diagnostic = true;
+            if write_diagnostic {
             let _ = std::fs::create_dir_all(r"C:\ProgramData\HuFu\diag");
             let _ = std::fs::write(
                 format!(r"C:\ProgramData\HuFu\diag\act-{}.txt", std::process::id()),
                 line,
             );
+            }
         }
         // 上报激活：托盘图标「仅虎符激活时显示」
         let _ = crate::ipc::call(&serde_json::json!({"op": "ime", "active": true}));
@@ -3330,6 +3336,8 @@ pub fn trace_path() -> std::path::PathBuf {
 }
 
 pub fn trace(msg: &str) {
+    #[cfg(feature = "issue23-regression")]
+    if crate::isolated_component_test() { return ; }
     use std::io::Write;
     static EXE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
     static FILE: std::sync::Mutex<Option<std::fs::File>> = std::sync::Mutex::new(None);
@@ -3405,6 +3413,8 @@ pub fn diag_enabled() -> bool {
 }
 
 pub fn diag_note(msg: &str) {
+    #[cfg(feature = "issue23-regression")]
+    if crate::isolated_component_test() { return ; }
     if !diag_enabled() {
         return;
     }

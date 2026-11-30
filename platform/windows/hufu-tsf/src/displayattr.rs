@@ -176,6 +176,8 @@ impl ITfDisplayAttributeProvider_Impl for crate::tsf::HuFuTs_Impl {
 /// GUID 时才能 CoCreate 到本 TIP。幂等；失败仅日志（增强显示不阻塞）。
 /// DllRegisterServer（装机提权）与 TIP Activate（每进程兜底）都调。
 pub fn register_provider_category() {
+    #[cfg(feature = "issue23-regression")]
+    if crate::isolated_component_test() { return ; }
     use windows::Win32::System::Com::{
         CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
         COINIT_APARTMENTTHREADED,
