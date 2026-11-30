@@ -250,6 +250,7 @@ fn tl_cand_hide() {
 
 /// 线程共享状态（文本服务 / 按键接收 / 编辑会话共用）。
 pub struct Shared {
+    langbar: Option<crate::langbar::Registration>,
     pub thread_mgr: Option<ITfThreadMgr>,
     pub client_id: u32,
     pub composition: Option<ITfComposition>,
@@ -671,6 +672,7 @@ impl Shared {
 
     fn new() -> Shared {
         Shared {
+            langbar: None,
             thread_mgr: None,
             client_id: 0,
             composition: None,
@@ -957,6 +959,16 @@ impl HuFuTs {
 
 impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
     fn Activate(&self, ptim: Option<&ITfThreadMgr>, tid: u32) -> Result<()> {
+        let tm = ptim
+            .cloned()
+            .ok_or_else(|| Error::from(HRESULT(-2147467259)))?;
+        let km: ITfKeystrokeMgr = tm.cast()?;
+        let sink: ITfKeyEventSink = unsafe { self.cast()? };
+        let tm_sink: ITfThreadMgrEventSink = unsafe { self.cast()? };
+        let tm_unknown: IUnknown = tm_sink.cast()?;
+        let lang_sink: windows::Win32::UI::TextServices::ITfActiveLanguageProfileNotifySink =
+            unsafe { self.cast()? };
+        let lang_unknown: IUnknown = lang_sink.cast()?;
         // 【滚轮缩放候选框】进程级锚点：candwin2 窗口过程静态重入用
         // 【二十六修】set 失败=非首激活（G_SHARED 已有主线程的）：
         // 小窗线程场景把自己的 Shared 登记线程局部（TL tick 用）。
@@ -975,12 +987,6 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
         // 期间 Shift down 可能已被旧世代记账、up 落在别家 TIP——首键
         // 前先对齐物理真值。
         sync_shift_latch(&self.shared);
-        let tm = ptim
-            .cloned()
-            .ok_or_else(|| Error::from(HRESULT(-2147467259)))?;
-        let km: ITfKeystrokeMgr = tm.cast()?;
-        // 把「自己」注册为前景按键接收器
-        let sink: ITfKeyEventSink = unsafe { self.cast()? };
         // 【2026-11-02 P1】留一份 sink 给 poll_tick 的延迟补挂兜底：poll 只有
         // SharedRef，拿不到 &self；本线程读写，不跨线程。
         TIP_SINK.with(|s| *s.borrow_mut() = Some(sink.clone()));
@@ -1098,10 +1104,8 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
             }
             // 文档焦点事件：失焦冲销会话+关候选窗（修「切窗后候选不关/回不来」）
             {
-                let tm_sink: ITfThreadMgrEventSink = self.cast()?;
                 if let Ok(src) = tm.cast::<ITfSource>() {
-                    let unk: IUnknown = tm_sink.cast()?;
-                    if let Ok(cookie) = src.AdviseSink(&ITfThreadMgrEventSink::IID, Some(&unk)) {
+                    if let Ok(cookie) = src.AdviseSink(&ITfThreadMgrEventSink::IID, Some(&tm_unknown)) {
                         self.shared
                             .lock()
                             .unwrap_or_else(|e| e.into_inner())
@@ -1149,13 +1153,10 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
             // TIP 激活/自己失活」→ 冲销组段+收窗（OnActivated 见
             // impl 块）。
             {
-                let sink: windows::Win32::UI::TextServices::ITfActiveLanguageProfileNotifySink =
-                    self.cast()?;
                 if let Ok(src) = tm.cast::<ITfSource>() {
-                    let unk: IUnknown = sink.cast()?;
                     match src.AdviseSink(
                         &windows::Win32::UI::TextServices::ITfActiveLanguageProfileNotifySink::IID,
-                        Some(&unk),
+                        Some(&lang_unknown),
                     ) {
                         Ok(cookie) => {
                             self.shared
@@ -1197,9 +1198,7 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
         if first_activation {
             if let Some(tm) = g.thread_mgr.clone() {
                 if let Ok(lbm) = tm.cast::<ITfLangBarItemMgr>() {
-                    if crate::langbar::install(&lbm).is_err() {
-                        // 多线程重复挂同 GUID 会失败（正常）；留诊断即可
-                    }
+                    g.langbar = crate::langbar::install(&lbm).ok();
                 }
             }
             // 系统输入指示「中/A」：compartment 同步（本线程 + 全局），
@@ -1245,6 +1244,12 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
     }
 
     fn Deactivate(&self) -> Result<()> {
+        let registration = {
+            let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+            if g.thread_mgr.is_none() { return Ok(()); }
+            g.langbar.take()
+        };
+        if let Some(registration) = registration { registration.uninstall(); }
         crate::candidate_ui::reset();
         // 【四十五修·诊断】Deactivate 是否被调（切输入法残留窗排查：
         // 组段存续时 TSF 实测不调本方法——语言档案 sink 兜底）
@@ -1271,17 +1276,12 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
         // 【六十修】引擎侧会话一并清零（与 ime_switch_abort 同款）：
         // 本地 raw 清了但引擎还留着的话，切回虎符后下个键会把旧组
         // 段接回去（QQ 实测「残留编码继续用」的根子）。
-        std::thread::spawn(|| {
+        crate::module_lifetime::spawn_ipc(|| {
             let _ = crate::ipc::call(&serde_json::json!({ "op": "focus" }));
         });
-        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        // compartment 监听摘除（语言栏项同理，各自对称）
         crate::langbar::uninstall_compartments();
+        let mut g = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(tm) = g.thread_mgr.clone() {
-            // 语言栏项摘除（与本线程 Activate 对称）
-            if let Ok(lbm) = tm.cast::<ITfLangBarItemMgr>() {
-                crate::langbar::uninstall(&lbm);
-            }
             if let Ok(km) = tm.cast::<ITfKeystrokeMgr>() {
                 unsafe {
                     let _ = km.UnadviseKeyEventSink(g.client_id);
@@ -1343,6 +1343,13 @@ impl ITfTextInputProcessor_Impl for HuFuTs_Impl {
         // 【六十修·熔断】失活到下次 Activate：迟到的渲染（轮询/上屏
         // 暂留帧/引擎应答）一律早退——藏掉的窗不再被复活。
         g.ime_dead = true;
+        THREAD_TM.with(|slot| {
+            let mut tm = slot.borrow_mut();
+            if THREAD_TID.with(|id| id.get()) == g.client_id && tm.as_ref() == g.thread_mgr.as_ref() {
+                *tm = None;
+                THREAD_TID.with(|id| id.set(0));
+            }
+        });
         g.thread_mgr = None;
         g.client_id = 0;
         Ok(())
@@ -1774,7 +1781,7 @@ pub(crate) fn ime_switch_abort(shared: &SharedRef) {
         let _ = run_session_sync_only(shared, Op::ClearComp, ctx);
     }
     // 2) 引擎会话清零（异步，与 OnSetFocus 同款 focus op）
-    std::thread::spawn(|| {
+    crate::module_lifetime::spawn_ipc(|| {
         let _ = ipc::call(&serde_json::json!({ "op": "focus" }));
     });
     // 3) 本地状态 + 窗口（镜像焦点清理 D/E 块的必要子集）
@@ -1823,7 +1830,7 @@ pub(crate) fn ime_switch_abort(shared: &SharedRef) {
                 let _ = unsafe { m.EndUIElement(ui_id) };
             }
         } else {
-            std::thread::spawn(|| {
+            crate::module_lifetime::spawn_ipc(|| {
                 let _ = ipc::call(&serde_json::json!({ "op": "cand_hide" }));
             });
         }
@@ -2688,7 +2695,7 @@ fn handle_set_focus(
     // 焦点切换是拉齐的唯一时机。Shared 含 COM 原始指针不可跨
     // 线程 → worker 经 CHINESE_SYNC 原子中转，下一次 dispatch
     // （UI 线程）懒应用（焦点到首键间隔数百 ms，管道 ms 级）。
-    std::thread::spawn(|| {
+    crate::module_lifetime::spawn_ipc(|| {
         // 【急切同步+防陈旧 2026-10-14】先快照落盘序号再发 focus：回执
         // 到手时若序号已前进（期间用户切换了中英），这份回执就是陈旧
         // 值，应用侧作废。存好即 PostMessage defer 窗立即应用（不等下
@@ -2780,7 +2787,7 @@ fn handle_set_focus(
                     let _ = unsafe { m.EndUIElement(ui_id) };
                 }
             } else {
-                std::thread::spawn(|| {
+                crate::module_lifetime::spawn_ipc(|| {
                     let _ = ipc::call(&serde_json::json!({ "op": "cand_hide" }));
                 });
             }
