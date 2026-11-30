@@ -106,7 +106,9 @@ int wmain(int argc, wchar_t **argv) {
     DWORD loader_error = GetLastError();
     CHECK(!failed && loader_error == ERROR_DLL_INIT_FAILED && !GetModuleHandleW(failed_dll));
     CHECK(SUCCEEDED(CoInitializeEx(NULL,COINIT_APARTMENTTHREADED)));
-    const int cycles = 6;
+    wchar_t abi[8] = {0};
+    GetEnvironmentVariableW(L"HUFU_TLS_CONTROL",abi,8);
+    const int cycles = !wcscmp(abi,L"msvc") ? 50 : 6;
     for(int i=0;i<cycles;++i) {
         DWORD sample=TlsAlloc();
         if(sample!=TLS_OUT_OF_INDEXES) TlsFree(sample);

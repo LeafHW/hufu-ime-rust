@@ -20,6 +20,7 @@ jobs:
     env:
       TARGET: ${{ matrix.cpu }}-pc-windows-${{ matrix.abi }}
       CARGO_PROFILE_RELEASE_DEBUG: 0
+      HUFU_TLS_CONTROL: ${{ matrix.abi }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -38,6 +39,7 @@ jobs:
           "CARGO_TARGET_DIR=$env:RUNNER_TEMP\hufu-build" >> $env:GITHUB_ENV
           rustc +1.100.0 -vV
       - if: matrix.abi == 'gnu'
+        id: msys
         uses: msys2/setup-msys2@v2
         with:
           msystem: ${{ matrix.cpu == 'i686' && 'MINGW32' || 'MINGW64' }}
@@ -47,8 +49,10 @@ jobs:
         working-directory: platform/windows
         run: |
           if ($env:TARGET -like '*-gnu') {
-            $gcc = (msys2 -c 'cygpath -wa "$(gcc -print-libgcc-file-name)"' | Select-Object -Last 1).Trim()
-            $mingw = (msys2 -c 'cygpath -wa "$(gcc -print-file-name=libkernel32.a)"' | Select-Object -Last 1).Trim()
+            $system = if ($env:TARGET -like 'i686*') { 'mingw32' } else { 'mingw64' }
+            $compiler = Join-Path '${{ steps.msys.outputs.msys2-location }}' "$system/bin/gcc.exe"
+            $gcc = (& $compiler -print-libgcc-file-name).Trim()
+            $mingw = (& $compiler -print-file-name=libkernel32.a).Trim()
             if (!(Test-Path $gcc) -or !(Test-Path $mingw)) { throw "Missing GNU libraries: $gcc / $mingw" }
             $sysroot = rustc +1.100.0 --print sysroot
             $env:PATH = "$sysroot\lib\rustlib\x86_64-pc-windows-msvc\bin;$env:PATH"
@@ -57,7 +61,7 @@ jobs:
             "RUSTFLAGS=$env:RUSTFLAGS" >> $env:GITHUB_ENV
           }
           cargo +1.100.0 build --release --locked --target $env:TARGET -p hufu-tsf --features issue23-regression
-      - name: Run six private load and unload cycles
+      - name: Run bounded private load and unload cycles
         shell: pwsh
         run: |
           $kit = 'platform/windows/tests/issue23'
