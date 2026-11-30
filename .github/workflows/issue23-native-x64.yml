@@ -3,6 +3,7 @@ name: TSF private native Windows checks
 on:
   push:
     branches: [test/issue23-native-x64]
+    paths-ignore: ['docs/**']
 
 permissions:
   contents: read
@@ -83,6 +84,14 @@ jobs:
           & "tests/issue23/verify.cmd" "$env:CARGO_TARGET_DIR\$env:TARGET\release\hufu_tsf.dll" "$env:RUNNER_TEMP\trace-run"
           if ($LASTEXITCODE) { exit $LASTEXITCODE }
           if (!(Select-String -Quiet -Pattern '^lazykey A ' -Path "$env:RUNNER_TEMP\trace-run\run.txt")) { throw "Missing LazyKey acquisition trace" }
+      - name: Match traced owners to exact data symbol addresses
+        if: matrix.abi == 'gnu'
+        shell: pwsh
+        run: |
+          $image = "$env:RUNNER_TEMP\traced-build\$env:TARGET\release\hufu_tsf.dll"
+          $out = "$env:RUNNER_TEMP\trace-run"
+          python platform/windows/tests/issue23/key_owners.py "$image" "$out\run.txt" | Tee-Object -FilePath "$out\key-owners.txt"
+          exit $LASTEXITCODE
       - name: Preserve text evidence
         if: always()
         uses: actions/upload-artifact@v4
