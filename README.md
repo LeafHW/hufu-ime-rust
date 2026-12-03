@@ -7,14 +7,14 @@
 
 ## 主要功能
 
-- **虎码整句**：整句输入为核心，ngram 组句 + Qwen3 神经重排，全部权重可调
+- **虎码整句**：整句输入为核心，ngram 组句（TCSKNM02/03/04）+ Qwen3 神经重排，全部权重可调
 - **多码表格式**：HuFu 原生 / Rime / 多多 / QQ五笔 / 虎整句，放入方案目录自动识别
 - **方案管理**：方案即目录，一键切换，每方案独立用户词
 - **候选交互**：多种选重键、翻页、竖排/横排、调序/置顶/软删、滚轮缩放、拖动移位、Shift 标点形态
 - **符号系统**：快符、分类符号、动态变量（日期/时间）、`\calc` 计算器、`\w` 自动造词
 - **繁简与注解**：OpenCC 简繁 + emoji 候选变体，拼音/拆分/Unicode 注释，双拼反查
 - **皮肤**：JSON 皮肤 + 毛玻璃等材质，兼容导入 weasel/squirrel 配色
-- **图形设置**：本地 Web UI 全图形化，不碰 yaml/lua；用户词管理、数据快照导入导出
+- **图形设置**：本地 Web UI 全图形化（`/next` React 设置页 + 旧单页），不碰 yaml/lua；用户词管理、云同步、数据快照导入导出
 - **按键音效**：4 类按键音，音量可调
 
 功能明细详见 [docs/features.md](docs/features.md)。
@@ -64,6 +64,7 @@ Linux 详见 [platform/linux/README.md](platform/linux/README.md)
 | [architecture.md](docs/architecture.md) | 架构设计与数据流 |
 | [build.md](docs/build.md) | 源码构建与系统注册 |
 | [status.md](docs/status.md) | 当前进度与测试基准 |
+| [open-items.md](docs/open-items.md) | 未完事项与待办登记 |
 | [dictionary-formats.md](docs/dictionary-formats.md) | 码表格式规范（含 TCSKNM02 模型布局） |
 | [platform/linux/README.md](platform/linux/README.md) | Linux 前端：简介 / 功能 / 安装卸载 / 作者声明 |
 | [asset-sources.md](docs/asset-sources.md) | 资源来源、版本与许可 |

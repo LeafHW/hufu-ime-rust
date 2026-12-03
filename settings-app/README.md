@@ -1,7 +1,7 @@
 # 虎符设置（新）
 
-React 19 + TypeScript + Vite 的新设置窗口。**10 个页面全部接入真实数据**：概览、方案、输入、键位编辑、皮肤工作室、候选挂件、整句模型、数据与备份、云同步、关于。
-窗口壳已是 `hufu-settings.exe` 默认入口（`/next?shell=1`），旧设置页 `/` 保留作回滚。严格验收结果与已知差异见 `hufu/docs/设置窗口验收报告.md`。
+React 19 + TypeScript + Vite 的新设置窗口。**13 个页面全部接入真实数据**：概览、方案、输入、跟打器、键位编辑、皮肤工作室、动效、候选挂件、整句模型、数据与备份、云同步、关于、打赏。
+窗口壳 `hufu-settings.exe`（`/next?shell=1`）在上游 Windows 线，本检出只含应用源码与 `dist/`；旧设置页 `/` 保留作回滚。严格验收结果与已知差异见上游 `设置窗口验收报告.md`，不在本检出。
 
 ## 运行
 
@@ -84,7 +84,7 @@ React 在 `?shell=1` 下显示自定义标题栏；原生 caption 已去掉（`W
 拖拽和最小化/最大化/关闭通过 WebView2 WebMessage（`win:drag|minimize|maximize|close`）交给宿主。
 日常入口 `run.ps1` 直接加载 server 的 `/next`。
 
-实机截图（PrintWindow，1280×800）：
+实机截图（PrintWindow，1280×800；本线未随仓库移植 `screenshots/`，需要时见 dev-latency 分支）：
 
 - 概览：`screenshots/shell-overview.png`
 - 皮肤工作室：`screenshots/shell-skin.png`
