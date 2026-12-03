@@ -1,6 +1,6 @@
 # 虎符 HuFu · 当前进度与测试
 
-> 本页由 README 的「当前进度 / 测试」段拆出，随版本持续更新。
+> 当前进度、模块状态与测试基准；随版本持续更新。
 
 ## 模块进度
 
@@ -14,9 +14,9 @@
 | `hufu-skin`              | ✅          | 19 颜色角色 + 材质模型；weasel 配色互导（含 0xAABBGGRR ↔ #RRGGBBAA） |
 | `hufu-cli`               | ✅          | check / convert / repl                                       |
 | `hufu-server` + 设置 GUI | ✅          | **75 REST 路由**（36 GET + 38 POST + 1 DELETE）：设置读写/候选置顶隐藏/音效包与试听/云同步 15 条/跟打器词提/更新下载/全量快照导入导出；`\\.\pipe\hufu-ime` 命名管道 + Unix socket；pipeclient 全操作通过；**双设置页**：`/next` 为 React 19 + Vite 的 `settings-app`（dist 编译期嵌入二进制），`/` 保留旧单页（已并入 Linux 加词/加权/个人存储表与云同步/音效包等新功能） |
-| Windows TSF              | ✅ 真机全通 | `hufu_tsf.dll`（纯 Rust + windows-rs 0.58）；**系统级激活实测**：Win+空格 第 4 项（虎图标）、汉字上屏、候选窗贴光标跟随、选区顺序正确；**应用矩阵**：记事本/浏览器/VSCode/QQ/DSH/Listary 全通过。注册九步一键化（install.ps1 + reg-fix.ps1）；DLL 轨迹日志 `%TEMP%\hufu-tsf-trace.log`。运行时铁律：EditSession 用 ASYNCDONTCARE、组段走 GetSelection→StartComposition、GetTextExt 即屏幕坐标 |
-| macOS IMK                | 🔨 骨架     | HuFuInputController（键码→Unix socket→组段/上屏）+ CandidatePanel（NSVisualEffectView 四材质）+ Info.plist + build.sh；帧协议与 Windows 管道一致；**需在 Mac 上编译迭代** |
-| Linux fcitx5             | ✅ 可用     | `platform/linux`：Rust staticlib（Unix socket 客户端 + C ABI）+ C++ 薄壳；候选/组段/上屏/**候选点击上屏**；fcitx5-configtool 设置页 + Web 设置页（`/` 旧页与 `/next` React 页均可用于加词/加权/云同步/音效包）；**英文输入由 fcitx5 键盘布局提供**（引擎不带中英切换，CapsLock/中英切换不下发；Shift+字母按 A-Z 交回引擎，Shift+符号/数字仍由 fcitx5 处理）；**状态栏「虎符」托盘菜单**（重载码表 / 打开方案文件夹 / 打开设置页 / 导出码表 / 切换方案 / 加词 / 加权 / 个人存储表 / 候选置顶·前移·后移·置底·删除·与下条对调 / 按键音效 / 引擎状态 / 候选窗显示预编辑；加词/加权与设置页共用 `/api/user_word/add`、`/api/user_word/weight` 落盘；`/jc`、`/jq` 可唤起原生加词/加权框；设置页方案区提供加词/加权/个人存储表按钮）；**字反查**（默认 `~`，取光标左侧汉字，两排显示拼音与虎码·拆分，数据取自随包资源）；install.sh `-s` 系统级 / `-u` 用户级装 addon + systemd user 服务（空参/`-h` 显示用法；两种方式都装配用户运行时；`-t` 独立安装/更新 fcitx5 主题、`-m` 从 GitHub Release 下载/安装模型（`-s`/`-u` 不隐含 `-t`/`-m`））+ **仓库 `assets/` 自带码表/资源装配**（注释/拆分/全拼反查/符号/音效 wav；含默认「虎整句」方案），装配前按 `assets/MANIFEST` 校验来源；uninstall.sh 空参/`-h` 显示用法，按 `-s`/`-u`/`-m`/`-t` 组合清理（可合并为 `-su`/`-sum`；系统级 / 用户级 / 模型 / 主题（`-t` 独立，`-u` 不清主题））；已完成隔离 fcitx5 + DBus 的按键/候选/Web 加词端到端验证；**系统级安装后的状态菜单/原生框全量回归待做**（见 [open-items.md](open-items.md)） |
+| Windows TSF              | ✅ 实机验证 | `hufu_tsf.dll`（纯 Rust + windows-rs 0.58）；**系统级激活实测**：Win+空格 第 4 项（虎图标）、汉字上屏、候选窗贴光标跟随、选区顺序正确；**应用矩阵**：记事本/浏览器/VSCode/QQ/DSH/Listary 全通过。注册九步一键化（install.ps1 + reg-fix.ps1）；DLL 轨迹日志 `%TEMP%\hufu-tsf-trace.log`。运行时铁律：EditSession 用 ASYNCDONTCARE、组段走 GetSelection→StartComposition、GetTextExt 即屏幕坐标 |
+| macOS IMK                | 🚧 开发中   | HuFuInputController（键码→Unix socket→组段/上屏）+ CandidatePanel（NSVisualEffectView 四材质）+ Info.plist + build.sh；帧协议与 Windows 管道一致；**IMK 骨架已落地，需在 Mac 上实机迭代；暂无安装包** |
+| Linux fcitx5             | ✅ 可用     | Rust staticlib + C++ 薄壳（Unix socket）：候选/组段/上屏/点击上屏，fcitx5-configtool 与 Web 设置页；托盘菜单、字反查、`install.sh -s/-u/-t/-m` 与对称卸载；隔离 fcitx5 端到端已验，系统级安装全量回归待做（见 [open-items.md](open-items.md)） |
 
 ## 测试
 
@@ -28,7 +28,7 @@
 - 管道回归电池：lock 12/12、battery2 16/16、edge 17/17、flow 全过、设置生效性 7/7（皮肤热反映/横排/序号/延时/音效/调整日志）
 - Windows 冒烟：12 步 exit=0（COM 层 + msctf + 管道 + 候选窗 v2 四材质，横竖排各验一轮）
 - 重排端到端：`bwjdsk` → Qwen3 翻转 `[弱斗该,嫁𡀲]→[嫁𡀲,弱斗该]`，二次输入缓存即时生效
-- **万句基准（tbench v2）**：新语料 1 万句、整句虎规则逐字全码连打——准率 **99.50%**、提前上屏覆盖 ~40%、残留码长 3.5 键、触达 p50 ~6ms；各版本基准与口径见 [benchmark-latency-100.md](benchmark-latency-100.md) / [benchmark-qwen-vs-ngram.md](benchmark-qwen-vs-ngram.md)
+- **万句基准（tbench v2，NOLEARN）**：整句虎规则逐字全码连打 1 万句——纯 ngram 准率 **99.73%**（2026-10-26 万句 A/B 实测 99.740%，26 错句）；叠加 Qwen3 神经重排 **≥99.9%**（2026-11-03 错句重排实测 99.93%）；提前上屏覆盖 ~85%、残留码长 ~4.4 键、触达 p50 8~12ms。各版本基准与口径见 [benchmark-qwen-vs-ngram.md](benchmark-qwen-vs-ngram.md) / [benchmark-latency-100.md](benchmark-latency-100.md)
 
 ## 整句 A/B 压测（5 万句语料）
 

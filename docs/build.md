@@ -97,4 +97,4 @@ React 设置页为 `http://127.0.0.1:4390/next`。
 
 ## macOS 前端
 
-尚未开始开发（仅有骨架代码）。结构见 [platform/macos/README.md](../platform/macos/README.md)。
+开发中（IMK 骨架已落地，待 Mac 实机迭代；暂无安装包）。结构见 [platform/macos/README.md](../platform/macos/README.md)。
