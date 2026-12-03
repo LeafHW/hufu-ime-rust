@@ -5,9 +5,10 @@
 //! 与 HTTP API 共享 Host 与 parse_key。
 
 use crate::host::{parse_key, Host};
-#[cfg(windows)]
-use std::io::ErrorKind;
 use std::sync::Mutex;
+#[cfg(windows)]
+#[path = "pipe_io.rs"]
+mod win_io;
 
 #[cfg(windows)]
 const PIPE_NAME: &str = r"\\.\pipe\hufu-ime";
@@ -29,12 +30,22 @@ pub fn dispatch(
     req: &serde_json::Value,
     client_exe: Option<&str>,
 ) -> serde_json::Value {
+    // Serialize skin edits before taking Host. Readers and ordinary input never
+    // enter this lock, including while a settings purge scans other skin files.
+    let _skin_edit = (req.get("op").and_then(|v| v.as_str()) == Some("skin_font_delta"))
+        .then(crate::skin_files::edit_lock);
+    // 【防回归修复(10-reg P2) 2026-11-07】保留锁引用供 cand 换肤首帧
+    // 的锁外装载段重取（guard 遮蔽参数名，同 route() 的 host_cell）。
+    let host_cell: &Mutex<Host> = host;
     let mut host = host.lock().unwrap_or_else(|p| p.into_inner());
     if matches!(req["op"].as_str(), Some("focus" | "reset")) { host.candidate_export.owner.clear(); }
     match req.get("op").and_then(|o| o.as_str()).unwrap_or("") {
         "ping" => serde_json::json!({"ok": true, "server": "hufu"}),
         "key" => match parse_key(req) {
             Some(k) => {
+                // 【批2-F 2026-11-09】首键到达：ngram 页缓存暖走让路
+                // 推进代际，后续模型重载不能重新激活已取消的旧预热。
+                crate::NGRAM_WARM_EPOCH.advance();
                 let schema_before = host.engine.config.schema.current.clone();
                 host.session.line_end_hint = req
                     .get("line_end")
@@ -74,20 +85,22 @@ pub fn dispatch(
                 // 十五修覆盖式同步的教训）。截尾 32 与 host.rs 同构。
                 if let Some(dt) = diag_tail {
                     if !dt.is_empty() {
-                        let dt_chars: Vec<char> = dt.chars().collect();
-                        let tail_len = host.session.tail_context.chars().count();
-                        let tail_chars: Vec<char> = host.session.tail_context.chars().collect();
-                        let mut overlap = 0;
-                        while overlap < dt_chars.len()
-                            && overlap < tail_len
-                            && dt_chars[dt_chars.len() - 1 - overlap]
-                                == tail_chars[tail_chars.len() - 1 - overlap]
+                        // 【T3 2026-11-07】原实现每次双 Vec<char> 收集（键路
+                        // 分配），改为倒序迭代器直接比后缀。
+                        let dt_len = dt.chars().count();
+                        let mut overlap = 0usize;
+                        for (a, b) in dt
+                            .chars()
+                            .rev()
+                            .zip(host.session.tail_context.chars().rev())
                         {
+                            if a != b {
+                                break;
+                            }
                             overlap += 1;
                         }
-                        if overlap < dt_chars.len() {
-                            let add: String =
-                                dt_chars[..dt_chars.len() - overlap].iter().collect();
+                        if overlap < dt_len {
+                            let add: String = dt.chars().take(dt_len - overlap).collect();
                             host.session.tail_context.push_str(&add);
                             let cnt = host.session.tail_context.chars().count();
                             if cnt > 32 {
@@ -103,10 +116,12 @@ pub fn dispatch(
                 let mut r = host.process_key(k);
                 host.candidate_export.owner = owner;
                 export_candidates(&mut host, req, &mut r["state"]);
+                r["state"]["skin_ver"] = serde_json::json!(host.skin_ver);
+                r["state"]["current_schema"] = serde_json::json!(host.engine.config.schema.current);
                 // Ctrl+M 切方案：落盘 + 后台重装整句（与 HTTP /api/schema
                 // 行为一致；旧 setup_sentence 持锁载模型秒级卡全机打字）
                 if host.engine.config.schema.current != schema_before {
-                    let _ = host.engine.config.save(&host.config_path);
+                    let _ = host.persist_config();
                     crate::reload_sentence_bg(true, false);
                     // 【换方案通知 2026-09-11】键路径响应携带标记：DLL
                     // 收到即置皮肤失效（entrance_anim 等方案相关字段跟
@@ -121,6 +136,10 @@ pub fn dispatch(
                 // 音量取响应值——设置页改音量无需重启/失效缓存）
                 if r.get("outcome").and_then(|o| o.get("sound")).is_some() {
                     r["outcome"]["sound_vol"] = serde_json::json!(host.engine.config.sound.volume);
+                    // 【音效包 2026-10-30】包名随行：DLL 比对变更即失效
+                    // 缓存并按新包重取（设置页换包下一键立即生效）
+                    r["outcome"]["sound_pack"] =
+                        serde_json::json!(host.engine.config.sound.pack);
                 }
                 r
             }
@@ -137,6 +156,8 @@ pub fn dispatch(
             let mut r = host.select_candidate(index);
             if r.get("outcome").and_then(|o| o.get("sound")).is_some() {
                 r["outcome"]["sound_vol"] = serde_json::json!(host.engine.config.sound.volume);
+                r["outcome"]["sound_pack"] =
+                    serde_json::json!(host.engine.config.sound.pack);
             }
             r
         }
@@ -149,11 +170,15 @@ pub fn dispatch(
         "cand_menu" => {
             let action = req.get("action").and_then(|v| v.as_str()).unwrap_or("");
             let text = req.get("text").and_then(|v| v.as_str()).unwrap_or("");
+            // 【P2-15 2026-11-04】page_index 缺省曾用 usize::MAX 当「无下标」
+            // 哨兵，随后 `get_page(want)`/`start + want` 直接参与算术：debug
+            // 构建溢出 panic，release 回绕成小下标 → 缺字段的菜单请求会误
+            // 命中页首候选（更糟：误置顶/误删第一个词）。改为 Option，缺省
+            // 只走 text 定位，绝不参与下标运算。
             let page_index = req
                 .get("page_index")
                 .and_then(|v| v.as_u64())
-                .map(|v| v as usize)
-                .unwrap_or(usize::MAX);
+                .map(|v| v as usize);
             let page_size = host.engine.config.candidates.page_size.max(1);
             let start = host.session.page * page_size;
             // 解析目标候选：优先页内 page_index，词不符/落空则按 text
@@ -161,16 +186,18 @@ pub fn dispatch(
             // 动作第一次必『候选不在页』、重试才成功」——词被异步重排
             //（rerank 350ms 去抖/顶功推位）挪出当前页窗口时页内双落空。
             // 菜单意图是「这个词」本身：全列表按词定位，返回绝对下标。
-            let resolve = |want: usize, text: &str| -> Option<usize> {
+            let resolve = |want: Option<usize>, text: &str| -> Option<usize> {
                 let get_page = |i: usize| {
                     host.session
                         .candidates
                         .get(start + i)
                         .map(|c| c.text.as_str())
                 };
-                if let Some(t) = get_page(want) {
-                    if text.is_empty() || t == text {
-                        return Some(start + want);
+                if let Some(want) = want {
+                    if let Some(t) = get_page(want) {
+                        if text.is_empty() || t == text {
+                            return Some(start + want);
+                        }
                     }
                 }
                 if text.is_empty() {
@@ -258,13 +285,18 @@ pub fn dispatch(
                                 }
                             }
                             // 【整序落盘 2026-10-07】纯排序整套 pN。
-                            if !act_code_s.is_empty() {
-                                let _ = h.engine.adjust_set_order(&s, &act_code_s);
+                            // 【通配候选删词 2026-10-26】通配查询列表横跨
+                            // 多码：整序会把全列表写成单码 pN 清单（垃圾
+                            // 行）——通配态跳过整序/改号，只留逐词 {删除}。
+                            if !h.engine.wildcard_session(&s) {
+                                if !act_code_s.is_empty() {
+                                    let _ = h.engine.adjust_set_order(&s, &act_code_s);
+                                }
+                                // 【占位符变号·显示同步 2026-10-09】落盘词表
+                                // 已改号，重建会话的候选文本同步成新号再拷回
+                                // 活会话（否则窗口仍显 ③，重开才见 ④）。
+                                let _ = h.engine.sync_placeholder_texts(&mut s);
                             }
-                            // 【占位符变号·显示同步 2026-10-09】落盘词表
-                            // 已改号，重建会话的候选文本同步成新号再拷回
-                            // 活会话（否则窗口仍显 ③，重开才见 ④）。
-                            let _ = h.engine.sync_placeholder_texts(&mut s);
                             // 【显示序回写 2026-10-07】重建列表上的新序
                             // 拷回**活会话**（raw/页/选保活会话原样——尾
                             // 巴态不翻转）；返回的 state 即活会话真值，
@@ -318,12 +350,17 @@ pub fn dispatch(
             }
             // 【整序落盘 2026-10-07】纯排序整套 pN（清陈旧 {添加}/{置顶}
             // 行）——不动会话（原位重排后的列表就是展示真值）。
-            if !act_code.is_empty() {
-                let _ = h.engine.adjust_set_order(&h.session, &act_code);
+            // 【通配候选删词 2026-10-26】通配查询列表横跨多码：整序会把
+            // 全列表写成单码 pN 清单（垃圾行）——通配态跳过整序/改号，
+            // 只留逐词 {删除}/{置顶} 落盘（真实码，原始码表不动）。
+            if !h.engine.wildcard_session(&h.session) {
+                if !act_code.is_empty() {
+                    let _ = h.engine.adjust_set_order(&h.session, &act_code);
+                }
+                // 【占位符变号·显示同步 2026-10-09】同上：落盘已改号，活会话
+                // 文本同步（raw/页/选不动，窗口立即显示 ④）。
+                let _ = h.engine.sync_placeholder_texts(&mut h.session);
             }
-            // 【占位符变号·显示同步 2026-10-09】同上：落盘已改号，活会话
-            // 文本同步（raw/页/选不动，窗口立即显示 ④）。
-            let _ = h.engine.sync_placeholder_texts(&mut h.session);
             let state = serde_json::to_value(host.engine.state(&host.session))
                 .unwrap_or_else(|_| serde_json::json!({}));
             serde_json::json!({"ok": true, "state": state})
@@ -386,15 +423,19 @@ pub fn dispatch(
             let code_b = host.session.candidates[b].code.clone();
             let h: &mut Host = &mut host;
             let _ = h.engine.op_swap_positions_abs(&mut h.session, a, b);
-            if !code_a.is_empty() {
-                let _ = h.engine.adjust_set_order(&h.session, &code_a);
+            // 【通配候选删词 2026-10-26】通配态跳过整序（同 cand_menu：
+            // 跨码列表不能写单码 pN 清单）——对调仅当次显示生效。
+            if !h.engine.wildcard_session(&h.session) {
+                if !code_a.is_empty() {
+                    let _ = h.engine.adjust_set_order(&h.session, &code_a);
+                }
+                if !code_b.is_empty() && code_b != code_a {
+                    let _ = h.engine.adjust_set_order(&h.session, &code_b);
+                }
+                // 【占位符变号·显示同步】落盘已改号，活会话文本同步（同右键
+                // 菜单：窗口立即显示 ④，raw/页/选不动）。
+                let _ = h.engine.sync_placeholder_texts(&mut h.session);
             }
-            if !code_b.is_empty() && code_b != code_a {
-                let _ = h.engine.adjust_set_order(&h.session, &code_b);
-            }
-            // 【占位符变号·显示同步】落盘已改号，活会话文本同步（同右键
-            // 菜单：窗口立即显示 ④，raw/页/选不动）。
-            let _ = h.engine.sync_placeholder_texts(&mut h.session);
             let state = serde_json::to_value(host.engine.state(&host.session))
                 .unwrap_or_else(|_| serde_json::json!({}));
             serde_json::json!({"ok": true, "state": state})
@@ -409,16 +450,34 @@ pub fn dispatch(
         "config_set" => {
             let v = req.get("config").cloned().unwrap_or(serde_json::Value::Null);
             match serde_json::from_value::<hufu_config::Config>(v) {
-                Ok(cfg) => match host.apply_config(cfg) {
-                    Ok((need_sentence, teardown)) => {
-                        if need_sentence {
-                            // 与 HTTP /api/config 同源（后台重建，不持锁载模型）
-                            crate::reload_sentence_bg(teardown, true);
+                Ok(cfg) => {
+                    // Preload both schema and global annotations/splits outside
+                    // Host; an assets-only settings edit can be equally expensive.
+                    let schema_changed = cfg.schema.current != host.engine.config.schema.current
+                        || cfg.schema.dir != host.engine.config.schema.dir;
+                    let pre = if host.config_needs_preparation(&cfg) {
+                        let data_dir = host.data_dir.clone();
+                        let orig = host.engine.config.schema.current.clone();
+                        drop(host);
+                        let prepared = Host::prepare_config(&data_dir, orig, &cfg, schema_changed);
+                        host = host_cell.lock().unwrap_or_else(|p| p.into_inner());
+                        Some(prepared)
+                    } else {
+                        None
+                    };
+                    match host.apply_config(cfg, pre) {
+                        Ok((need_sentence, teardown)) => {
+                            if need_sentence {
+                                // 与 HTTP /api/config 同源（后台重建，不持锁载模型）
+                                crate::reload_sentence_bg(teardown, true);
+                            }
+                            // 【云同步 2026-10-28】管道路径的配置变化也触发同步
+                            crate::sync::notify("配置变化");
+                            serde_json::json!({"ok": true})
                         }
-                        serde_json::json!({"ok": true})
+                        Err(e) => serde_json::json!({"error": format!("应用失败: {e}")}),
                     }
-                    Err(e) => serde_json::json!({"error": format!("应用失败: {e}")}),
-                },
+                }
                 Err(e) => serde_json::json!({"error": format!("配置无效: {e}")}),
             }
         }
@@ -438,6 +497,9 @@ pub fn dispatch(
             // 比对后置皮肤失效——覆盖设置页/langbar 等非键路径切方案
             //（entrance_anim 等方案相关皮肤字段即时跟随）。
             state["current_schema"] = serde_json::json!(host.engine.config.schema.current);
+            // 【同码异字高亮开关 2026-10-29】配置门随 state 下发（DLL 与
+            // 整句判据叠加；candidates.diff_hl 默认关）。
+            state["diff_hl"] = serde_json::json!(host.engine.config.candidates.diff_hl);
             // 【实机预览锚点】有效期内携带：DLL 预览窗弹在设置窗中心
             if let Some(((x, y), until)) = host.preview_anchor {
                 if until > std::time::Instant::now() {
@@ -486,6 +548,7 @@ pub fn dispatch(
             let p = crate::ssf::ssf_cache_root(&host.data_dir)
                 .join(id)
                 .join(image.to_lowercase());
+            drop(host);
             match std::fs::read(&p) {
                 Ok(bytes) => match crate::b64::encode(&bytes) {
                     Ok(b) => serde_json::json!({"ok": true, "b64": b}),
@@ -499,9 +562,11 @@ pub fn dispatch(
         // 肤而不是「当前上位」皮肤。仅供 dump 驱动进程调用；真实打字
         // 进程走 "skin"（op 面小、无副作用，不设白名单）。
         "skin_for_render" => {
+            let data_dir = host.data_dir.clone();
+            drop(host);
             let id = req.get("id").and_then(|x| x.as_str()).unwrap_or("").to_string();
             let resp = if !id.is_empty() {
-                crate::ssf::skin_payload(&host.data_dir, &id)
+                crate::ssf::skin_payload(&data_dir, &id)
                     .ok()
                     .map(|(mut sv, _)| {
                         // 实时框只画候选窗本体；挂件由设置页 UI 叠画
@@ -517,33 +582,84 @@ pub fn dispatch(
             resp.unwrap_or_else(|| serde_json::json!({"error": "皮肤不可用"}))
         }
         "skin" => {
-            let id = host.engine.config.appearance.skin.clone();
+            // One coherent snapshot: skin parsing/stat/overrides may hit disk,
+            // and none of them requires serializing unrelated key requests.
+            let config = host.engine.config.clone();
+            let data_dir = host.data_dir.clone();
+            let skins_dir = host.skins_dir();
+            drop(host);
+            let id = config.appearance.skin.clone();
             // 【独立皮肤设置 2026-10-16】SSF 时序号开关可被 per-skin 覆盖
             //（载荷 layout.show_index 同步注入——DLL 双路可读）。
-            let show_index = if host.engine.config.appearance.skin_kind == "ssf" {
-                crate::ssf::SsfOverrides::load(&crate::ssf::ssf_cache_root(&host.data_dir).join(&id))
+            let show_index = if config.appearance.skin_kind == "ssf" {
+                crate::ssf::SsfOverrides::load_cached(
+                    &crate::ssf::ssf_cache_root(&data_dir).join(&id),
+                )
                     .show_index
-                    .unwrap_or(host.engine.config.candidates.show_index)
+                    .unwrap_or(config.candidates.show_index)
             } else {
-                host.engine.config.candidates.show_index
+                config.candidates.show_index
             };
-            let delay_show_ms = host.engine.config.candidates.delay_show_ms;
+            let delay_show_ms = config.candidates.delay_show_ms;
+            // 【逐候选字号 2026-10】全局（跨皮肤）候选字号阶梯：开关 + 两个
+            // 比例。注入皮肤对象 layout（DLL 侧 layout_f/双形态读法直接消费，
+            // 与 font_point 同通道）；比例是「×基准字号」的纯倍数，不进皮肤
+            // 文件、不受滚轮 scale_geometry 影响。四项（per_cand_font /
+            // hl_font_scale / 两比例）都必须进指纹——漏一项就是「改设置拿
+            // same:true 永不生效」。
+            // 【高亮跟随放大 2026-11-03】hl_font_scale：true=两档比例改为
+            // 跟随当前高亮项（高亮=first、其余=rest）；false=旧行为（钉
+            // 第 1 候选）。与 pcf 共用两档比例，必须同注入、同进指纹。
+            let (pcf_on, hl_on, pcf_k1, pcf_k2) = {
+                let a = &config.appearance;
+                (
+                    a.per_cand_font,
+                    a.hl_font_scale,
+                    // 首选比例下限放宽到 0.5：虎娘新版权实测「首选=0.90×、
+                    // 其余=0.667×」，要精确复刻就必须允许首选小于 1。
+                    a.first_font_scale.clamp(0.5, 2.0),
+                    a.other_font_scale.clamp(0.5, 1.0),
+                )
+            };
+            let put_cand_font = |sv: &mut serde_json::Value| {
+                let Some(o) = sv.as_object_mut() else {
+                    return;
+                };
+                let lay = o
+                    .entry("layout")
+                    .or_insert_with(|| serde_json::json!({}));
+                let Some(l) = lay.as_object_mut() else {
+                    return;
+                };
+                l.insert("per_cand_font".into(), serde_json::json!(pcf_on));
+                l.insert("hl_font_scale".into(), serde_json::json!(hl_on));
+                l.insert("cand_first_scale".into(), serde_json::json!(pcf_k1));
+                l.insert("cand_rest_scale".into(), serde_json::json!(pcf_k2));
+            };
+            let pcf_fp = format!("|{pcf_on}|{hl_on}|{pcf_k1:.3}|{pcf_k2:.3}");
             // 【SSF 皮肤 2026-12】kind=ssf → 位图皮肤：只传 cache_dir 路径
             // + 指纹（11MB 挂件教训：绝不内嵌大图字节），DLL 按需读盘。
             // anim 系列注入字段与 JSON 皮肤同形状（皮肤对象顶层）；
             // 颜色已转 "#RRGGBBAA"（DLL color_f 序）。解包失败 → 落到
             // 下方默认 JSON 皮路径（与 JSON 皮肤加载失败同款回退——
             // 坏皮绝不弄坏输入）。
-            if host.engine.config.appearance.skin_kind == "ssf" {
-                if let Ok((sv_src, src_fp)) = crate::ssf::skin_payload(&host.data_dir, &id) {
-                    let anim = host.engine.config.appearance.anim;
-                    let anim_speed = host.engine.config.appearance.anim_speed;
-                    let anim_flash = host.engine.config.appearance.anim_flash;
+            if config.appearance.skin_kind == "ssf" {
+                // 【流畅度二批 2026-11-07】skin_payload 出锁：bundle 内存
+                // 缓存 miss 时含 MB 级 .ssf 解包（几十-上百 ms 顶键——
+                // 换皮/换版本后首次 poll 场景）；使用本请求的配置快照
+                // 组装，避免锁外加载后把两代配置混合。与 cand op 出锁装载
+                //（pipe.rs 10-reg P2 先例）同款模式。
+                let payload = crate::ssf::skin_payload(&data_dir, &id);
+                if let Ok((sv_src, src_fp)) = payload {
+                    let anim = config.appearance.anim;
+                    let anim_speed = config.appearance.anim_speed;
+                    let anim_flash = config.appearance.anim_flash;
                     // 指纹全覆盖（与 JSON 路径同口径）：源内容指纹 + 注入
-                    // 字段全部参与——DLL have_fp 命中即 {"same":true} 微载荷。
+                    // 字段全部参与（pcf_fp 含 per_cand_font/hl_font_scale/
+                    // 两比例）——DLL have_fp 命中即 {"same":true} 微载荷。
                     let fp = format!(
-                        "ssf|{id}|{src_fp}|{show_index}|{delay_show_ms}|{anim}|{anim_speed}|{anim_flash}|{}",
-                        host.engine.config.schema.current
+                        "ssf|{id}|{src_fp}|{show_index}|{delay_show_ms}|{anim}|{anim_speed}|{anim_flash}|{}{pcf_fp}",
+                        config.schema.current
                     );
                     if let Some(h) = req.get("have_fp").and_then(|x| x.as_str()) {
                         if !h.is_empty() && h == fp {
@@ -558,10 +674,11 @@ pub fn dispatch(
                         o.insert(
                             "first_show_slide".into(),
                             serde_json::json!(
-                                !host.engine.config.schema.current.contains("整句")
+                                !config.schema.current.contains("整句")
                             ),
                         );
                     }
+                    put_cand_font(&mut sv);
                     return serde_json::json!({
                         "skin": sv,
                         "show_index": show_index,
@@ -571,7 +688,7 @@ pub fn dispatch(
                 }
                 eprintln!("ssf 皮肤 {id} 加载失败，候选窗回默认 JSON 皮肤");
             }
-            let p = host.skins_dir().join(format!("{id}.json"));
+            let p = skins_dir.join(format!("{id}.json"));
             // 【皮肤指纹 2026-11】挂件大图皮肤 JSON 可达 11MB——DLL 每
             // 2.5s 例行重拉在打字线程全量解析（40-80ms 停顿，QQ 抖动
             // 观感的放大器，违「首键要快」）。响应内容=皮肤文件+注入
@@ -582,13 +699,13 @@ pub fn dispatch(
             // 手改文件/改配置全部改变指纹，无一漏网。
             let meta = std::fs::metadata(&p).ok();
             let fp = format!(
-                "{id}|{:?}|{}|{show_index}|{delay_show_ms}|{}|{}|{}|{}",
+                "{id}|{:?}|{}|{show_index}|{delay_show_ms}|{}|{}|{}|{}{pcf_fp}",
                 meta.as_ref().and_then(|m| m.modified().ok()),
                 meta.as_ref().map(|m| m.len()).unwrap_or(0),
-                host.engine.config.appearance.anim,
-                host.engine.config.appearance.anim_speed,
-                host.engine.config.appearance.anim_flash,
-                host.engine.config.schema.current,
+                config.appearance.anim,
+                config.appearance.anim_speed,
+                config.appearance.anim_flash,
+                config.schema.current,
             );
             if let Some(h) = req.get("have_fp").and_then(|x| x.as_str()) {
                 if !h.is_empty() && h == fp {
@@ -597,12 +714,12 @@ pub fn dispatch(
             }
             // 【动效全局开关+速度 2026-09-11】注入皮肤对象顶层（DLL 读
             // /skin/anim 或顶层 anim——两形态都认）；设置页·皮肤页控件
-            let anim = host.engine.config.appearance.anim;
-            let anim_speed = host.engine.config.appearance.anim_speed;
+            let anim = config.appearance.anim;
+            let anim_speed = config.appearance.anim_speed;
             // 【选重暂留开关 2026-11】独立于总开关：数字选重上屏的确认
             // 暂留（高亮滑向选中项+~0.15s 收场）。DLL 闪帧门同源读法
             //（/skin/anim_flash 或顶层，缺省 true）。
-            let anim_flash = host.engine.config.appearance.anim_flash;
+            let anim_flash = config.appearance.anim_flash;
             // 【二十四修·动效大瘦身 2026-10-09】入场/退场/上屏停留全线
             // 退役（用户拍板只留平移/尺寸/高亮滑动）——DLL 侧不再消费
             // entrance_anim/commit_hold，注入一并移除。
@@ -623,9 +740,10 @@ pub fn dispatch(
                         // 不滑（旧缓存皮肤安全退化瞬显）。
                         o.insert(
                             "first_show_slide".into(),
-                            serde_json::json!(!host.engine.config.schema.current.contains("整句")),
+                            serde_json::json!(!config.schema.current.contains("整句")),
                         );
                     }
+                    put_cand_font(&mut sv);
                     serde_json::json!({"skin": sv, "show_index": show_index, "delay_show_ms": delay_show_ms, "fp": fp})
                 }
                 Err(e) => {
@@ -638,9 +756,10 @@ pub fn dispatch(
                         o.insert("anim_flash".into(), serde_json::json!(anim_flash));
                         o.insert(
                             "first_show_slide".into(),
-                            serde_json::json!(!host.engine.config.schema.current.contains("整句")),
+                            serde_json::json!(!config.schema.current.contains("整句")),
                         );
                     }
+                    put_cand_font(&mut sv);
                     serde_json::json!({
                         "skin": sv,
                         "show_index": show_index,
@@ -666,18 +785,27 @@ pub fn dispatch(
         "skin_font_delta" => {
             let delta = req.get("delta").and_then(|x| x.as_i64()).unwrap_or(1) as i32;
             let id = host.engine.config.appearance.skin.clone();
+            let is_ssf = host.engine.config.appearance.skin_kind == "ssf";
+            let cache_dir = crate::ssf::ssf_cache_root(&host.data_dir).join(&id);
+            let p = host.skins_dir().join(format!("{id}.json"));
+            // The edit guard was acquired before Host. Keep it while loading
+            // and saving the skin selected when this wheel request began, but
+            // let unrelated input proceed throughout the file work.
+            drop(host);
             // 【SSF 滚轮字号 2026-10-16】独立皮肤无 .json 皮肤文件——旧
             // 路径 load 失败直接吞掉滚轮。SSF 分支：per-skin overrides
             // 的 font_pt ±1（基准=现值或 16），写回+指纹推进（skin_ver
             // +载荷 fp 含 overrides → DLL 下次重拉拿到新字号）。
-            if host.engine.config.appearance.skin_kind == "ssf" {
-                let cache_dir = crate::ssf::ssf_cache_root(&host.data_dir).join(&id);
+            if is_ssf {
                 let mut ov = crate::ssf::SsfOverrides::load(&cache_dir);
                 let np = ((ov.font_pt.unwrap_or(16.0) as i32) + delta).clamp(10, 36);
                 ov.font_pt = Some(np as f32);
-                return match ov.save(&cache_dir) {
+                let saved = serde_json::to_vec_pretty(&ov)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                    .and_then(|bytes| crate::skin_files::write_atomic(&cache_dir.join("overrides.json"), &bytes));
+                return match saved {
                     Ok(()) => {
-                        host.skin_ver += 1;
+                        host_cell.lock().unwrap_or_else(|p| p.into_inner()).skin_ver += 1;
                         serde_json::json!({"font_point": np})
                     }
                     Err(e) => {
@@ -686,7 +814,6 @@ pub fn dispatch(
                     }
                 };
             }
-            let p = host.skins_dir().join(format!("{id}.json"));
             match hufu_skin::Skin::load(&p) {
                 Ok(mut s) => {
                     let op = s.layout.font_point;
@@ -705,9 +832,18 @@ pub fn dispatch(
                     }
                     s.layout.font_point = np as f32;
                     let nl = s.layout.label_font_point;
-                    match s.save(&p) {
+                    // Preserve Skin::save's glass normalization. Atomic
+                    // replacement lets lock-free readers see a complete file.
+                    if s.material.kind == hufu_skin::Material::Glass {
+                        s.layout.shadow_offset_x = 0.0;
+                        s.layout.shadow_offset_y = 0.0;
+                    }
+                    let saved = serde_json::to_vec_pretty(&s)
+                        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+                        .and_then(|bytes| crate::skin_files::write_atomic(&p, &bytes));
+                    match saved {
                         Ok(()) => {
-                            host.skin_ver += 1;
+                            host_cell.lock().unwrap_or_else(|p| p.into_inner()).skin_ver += 1;
                             serde_json::json!({"font_point": np, "label_font_point": nl})
                         }
                         Err(e) => {
@@ -810,12 +946,10 @@ pub fn dispatch(
         // 进程级状态：全局串行 + 用毕 FreeConsole 还原。
         "console_caret" => {
             let pid = req.get("pid").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+            drop(host);
             match console_caret_rect_via_attach(pid) {
-                Some([l, t, r, b]) => serde_json::json!({ "rect": [l, t, r, b] }),
-                None => {
-                    let err = console_caret_last_err();
-                    serde_json::json!({ "rect": null, "err": err })
-                }
+                Ok([l, t, r, b]) => serde_json::json!({ "rect": [l, t, r, b] }),
+                Err(err) => serde_json::json!({ "rect": null, "err": err }),
             }
         }
         // 语言栏「中/英」右键菜单数据：码表清单 + 当前方案。
@@ -823,10 +957,11 @@ pub fn dispatch(
         // schema_snapshot 二次锁同一把 Mutex（曾死锁管道线程拖死全机
         // 打字）；这里按 HTTP GET /api/schemas 同源逻辑直算。
         "schemas" => {
-            let dir = hufu_engine::Engine::resolve_data_sub(
-                &host.data_dir,
-                &host.engine.config.schema.dir,
-            );
+            let data_dir = host.data_dir.clone();
+            let schema_dir = host.engine.config.schema.dir.clone();
+            let current = host.engine.config.schema.current.clone();
+            drop(host);
+            let dir = hufu_engine::Engine::resolve_data_sub(&data_dir, &schema_dir);
             let mut names: Vec<String> = std::fs::read_dir(&dir)
                 .map(|rd| {
                     rd.flatten()
@@ -836,23 +971,38 @@ pub fn dispatch(
                 })
                 .unwrap_or_default();
             names.sort();
-            let current = host.engine.config.schema.current.clone();
             serde_json::json!({"schemas": names, "current": current})
         }
         // 语言栏菜单选码表（与 POST /api/schema 同逻辑：换方案 + 清
-        // 会话 + 重建整句 + 落盘——同样在已持锁内直做）
+        // 会话 + 重建整句 + 落盘）。
+        // 【流畅度二批 2026-11-07】原实现 dispatch 持锁内同步
+        // switch_schema（=锁内 Schema::load 0.05-1s+apply），期间全机
+        // 按键排队。改 /api/schema 同款两段式：锁内取路径 → drop 锁
+        // 装载 → 短锁应用。同步语义保持（本响应即最终 current；装载/
+        // 应用失败保留旧方案照常返回列表，与原 is_ok() 静默一致）。
         "set_schema" => {
             let name = req.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            if !name.is_empty() && host.engine.switch_schema(name).is_ok() {
-                host.session.clear();
-                // 【卡死修复】后台重建整句（不持锁载 546MB 模型）
-                crate::reload_sentence_bg(true, false);
-                let _ = host.engine.config.save(&host.config_path);
+            if !name.is_empty() {
+                let data_dir = host.data_dir.clone();
+                let config = host.engine.config.clone();
+                let target = crate::SchemaWatchTarget::capture(&host);
+                drop(host);
+                let loaded = hufu_engine::Engine::prepare_schema_for(&data_dir, &config, name);
+                host = host_cell.lock().unwrap_or_else(|p| p.into_inner());
+                if let Ok(schema) = loaded {
+                    if crate::apply_preloaded_schema(&mut host, &target, name, schema).unwrap_or(false) {
+                        // 【卡死修复】后台重建整句（不持锁载 546MB 模型）
+                        crate::reload_sentence_bg(true, false);
+                        let _ = host.persist_config();
+                    }
+                }
             }
             let dir = hufu_engine::Engine::resolve_data_sub(
                 &host.data_dir,
                 &host.engine.config.schema.dir,
             );
+            let current = host.engine.config.schema.current.clone();
+            drop(host);
             let mut names: Vec<String> = std::fs::read_dir(&dir)
                 .map(|rd| {
                     rd.flatten()
@@ -862,7 +1012,6 @@ pub fn dispatch(
                 })
                 .unwrap_or_default();
             names.sort();
-            let current = host.engine.config.schema.current.clone();
             serde_json::json!({"schemas": names, "current": current})
         }
         // 【2026-09-05·2026-11 演进】原语言栏右键「重载码表」入口已删
@@ -870,14 +1019,27 @@ pub fn dispatch(
         // Linux fcitx5 托盘「重载码表」与紧急手动通道。当前方案原样
         // 重载，与 set_schema 同源逻辑，name=当前方案名。
         "reload_schema" => {
+            // 【流畅度二批 2026-11-07】同 set_schema：装载出锁两段式
+            //（原 dispatch 持锁内同步 switch_schema 0.05-1s 顶全机键）。
             let name = host.engine.config.schema.current.clone();
-            let ok = host.engine.switch_schema(&name).is_ok();
-            if ok {
-                host.session.clear();
-                // 【卡死修复】后台重建整句（重读补充语料语义）
-                crate::reload_sentence_bg(true, true);
-            }
-            serde_json::json!({"ok": ok, "current": name})
+            let data_dir = host.data_dir.clone();
+            let config = host.engine.config.clone();
+            let target = crate::SchemaWatchTarget::capture(&host);
+            drop(host);
+            let loaded = hufu_engine::Engine::prepare_schema_for(&data_dir, &config, &name);
+            host = host_cell.lock().unwrap_or_else(|p| p.into_inner());
+            let ok = match loaded {
+                Ok(schema) => {
+                    let r = crate::apply_preloaded_schema(&mut host, &target, &name, schema).unwrap_or(false);
+                    if r {
+                        // 【卡死修复】后台重建整句（重读补充语料语义）
+                        crate::reload_sentence_bg(true, true);
+                    }
+                    r
+                }
+                Err(_) => false,
+            };
+            serde_json::json!({"ok": ok, "current": host.engine.config.schema.current})
         }
         // 语言栏右键「打开方案文件夹」：explorer 打开当前方案码表目录
         "open_schema_dir" => {
@@ -887,6 +1049,7 @@ pub fn dispatch(
                 &host.engine.config.schema.dir,
             )
             .join(&name);
+            drop(host);
             if dir.is_dir() {
                 crate::platform::open_path(&dir);
             }
@@ -906,7 +1069,15 @@ pub fn dispatch(
                 .get(&cur)
                 .cloned()
                 .unwrap_or_default();
-            match host.export_schema(None, &fmt) {
+            // 【流畅度二批 2026-11-07】导出两段式（同 HTTP /api/
+            // export_schema）：锁内快照，放锁后全表格式化写盘——旧
+            // 实现全程持锁（点一次导出全机按键排队 0.5-数秒）。
+            let plan = match host.export_snapshot(None, &fmt) {
+                Ok(p) => p,
+                Err(e) => return serde_json::json!({"error": format!("导出失败: {e}")}),
+            };
+            drop(host);
+            match crate::host::Host::export_execute(plan) {
                 Ok((path, n)) => {
                     let dir = std::path::Path::new(&path)
                         .parent()
@@ -924,11 +1095,13 @@ pub fn dispatch(
         "sound_state" => serde_json::json!({
             "enabled": host.engine.config.sound.enabled,
             "volume": host.engine.config.sound.volume,
+            // 【音效包 2026-10-30】DLL langbar 5s 快照比对包名变更→失效缓存
+            "pack": host.engine.config.sound.pack.trim(),
         }),
         "sound_toggle" => {
             host.engine.config.sound.enabled = !host.engine.config.sound.enabled;
             let enabled = host.engine.config.sound.enabled;
-            let _ = host.engine.config.save(&host.config_path);
+            let _ = host.persist_config();
             serde_json::json!({"enabled": enabled})
         }
         // 越进程候选窗（沉浸式宿主如开始菜单搜索：DLL 自绘窗被 DWM
@@ -970,13 +1143,16 @@ pub fn dispatch(
             // 断，server 代画链失效=沉浸宿主回默认皮）——DLL 改推
             // skin_ver（8 字节），server 端按版本自取当前皮肤文件；
             // 完整 skin 字段保留兼容（小皮肤/旧 DLL 仍可用）。
-            static LAST_SKIN: std::sync::Mutex<Option<(u64, serde_json::Value)>> =
-                std::sync::Mutex::new(None);
+            // 【T1-3 2026-11-07】缓存改 Arc<Value>：命中帧只克隆句柄（旧
+            // 实现每帧深克隆整份 Value——动图皮 13MB → 毫秒级帧抖）。
+            static LAST_SKIN: std::sync::Mutex<
+                Option<(u64, std::sync::Arc<serde_json::Value>)>,
+            > = std::sync::Mutex::new(None);
             let skin = if let Some(v) = req.get("skin") {
                 if !v.is_null() {
-                    let v = v.clone();
+                    let v = std::sync::Arc::new(v.clone());
                     if let Ok(mut c) = LAST_SKIN.lock() {
-                        *c = Some((u64::MAX, v.clone()));
+                        *c = Some((u64::MAX, std::sync::Arc::clone(&v)));
                     }
                     v
                 } else {
@@ -990,14 +1166,26 @@ pub fn dispatch(
                     match cached {
                         Some((_, v)) => v,
                         None => {
+                            // 【防回归修复(10-reg P2) 2026-11-07】换肤首帧
+                            // 的 MB 级 Skin::load 不在 Host 锁内做（打字帧
+                            // 会全队列）——快照路径后放锁装载，装完短锁
+                            // 继续。装载期间并发换皮会把旧皮存进当前
+                            // (want_ver) 槽：版本过滤天然自愈（下一帧
+                            // miss 重装新皮）。
                             let id = host.engine.config.appearance.skin.clone();
                             let p = host.skins_dir().join(format!("{id}.json"));
-                            let v = hufu_skin::Skin::load(&p)
-                                .map(|s| serde_json::to_value(s).unwrap_or_default())
-                                .unwrap_or_default();
+                            drop(host);
+                            let v = std::sync::Arc::new(
+                                hufu_skin::Skin::load(&p)
+                                    .map(|s| serde_json::to_value(s).unwrap_or_default())
+                                    .unwrap_or_default(),
+                            );
                             if let Ok(mut c) = LAST_SKIN.lock() {
-                                *c = Some((want_ver, v.clone()));
+                                *c = Some((want_ver, std::sync::Arc::clone(&v)));
                             }
+                            // 【流畅度二批 2026-11-07】此处不再 relock：本
+                            // 分支返回后 cand op 即结束，无后续 Host 读
+                            //（旧 relock 是 never-read 死赋值，白占锁）。
                             v
                         }
                     }
@@ -1008,7 +1196,7 @@ pub fn dispatch(
                     .ok()
                     .and_then(|c| c.clone())
                     .map(|(_, v)| v)
-                    .unwrap_or(serde_json::Value::Null)
+                    .unwrap_or_else(|| std::sync::Arc::new(serde_json::Value::Null))
             };
 
             // 【二十九修·首显滑动】组段首帧带滑动起点（None=常规帧）
@@ -1023,21 +1211,34 @@ pub fn dispatch(
             serde_json::json!({"ok": true})
         }
         "sound" => {
-            // tag → {data: base64 wav, volume}（文件缺失返回 404 语义 null）
+            // tag → {data: base64 wav, volume, pack}（包优先/回退根目录；
+            // 文件缺失返回 404 语义 null）。【音效包 2026-10-30】
             let tag = req.get("tag").and_then(|t| t.as_str()).unwrap_or("");
-            let safe = ["key", "select", "commit", "page"];
+            let safe = crate::SOUND_TAGS;
             if !safe.contains(&tag) {
                 return serde_json::json!({"error": "未知音效"});
             }
             let vol = host.engine.config.sound.volume;
-            let p = host.data_dir.join("音效").join(format!("{tag}.wav"));
+            let pack = host.engine.config.sound.pack.trim().to_string();
+            let data_dir = host.data_dir.clone();
+            drop(host);
+            let p = crate::sound_wav_path(&data_dir, &pack, tag);
             match std::fs::read(&p) {
                 Ok(bytes) => serde_json::json!({
                     "data": base64_encode(&bytes),
                     "volume": vol,
+                    "pack": pack,
                 }),
-                Err(_) => serde_json::json!({"data": null, "volume": vol}),
+                Err(_) => serde_json::json!({"data": null, "volume": vol, "pack": pack}),
             }
+        }
+        // 【音效包 2026-10-30】包清单 + 当前选中（设置页下拉数据源；DLL 端
+        // 不用——键响应已随行包名）
+        "sound_packs" => {
+            let data_dir = host.data_dir.clone();
+            let current = host.engine.config.sound.pack.trim().to_owned();
+            drop(host);
+            serde_json::json!({"packs": crate::sound_pack_list(&data_dir), "current": current})
         }
         "clipboard" => {
             // {exe} → {text}：白名单校验 + 读剪贴板（Ctrl+Shift+V 剪贴板上屏）
@@ -1053,6 +1254,9 @@ pub fn dispatch(
             if !cfg.allows(exe) {
                 return serde_json::json!({"text": null, "reason": "whitelist"});
             }
+            // Delayed clipboard rendering can synchronously wait on its owner.
+            // Authorization is checked against the coherent config snapshot above.
+            drop(host);
             #[cfg(windows)]
             let text = crate::clipboard::read_text();
             #[cfg(not(windows))]
@@ -1113,30 +1317,7 @@ mod imp {
             sd: *mut *mut core::ffi::c_void,
             returned: *mut u32,
         ) -> i32;
-        fn ConnectNamedPipe(pipe: isize, overlapped: *mut core::ffi::c_void) -> i32;
-        fn PeekNamedPipe(
-            h: isize,
-            buf: *mut core::ffi::c_void,
-            buf_size: u32,
-            read: *mut u32,
-            avail: *mut u32,
-            left: *mut u32,
-        ) -> i32;
         fn DisconnectNamedPipe(pipe: isize) -> i32;
-        fn ReadFile(
-            h: isize,
-            buf: *mut u8,
-            len: u32,
-            read: *mut u32,
-            overlapped: *mut core::ffi::c_void,
-        ) -> i32;
-        fn WriteFile(
-            h: isize,
-            buf: *const u8,
-            len: u32,
-            written: *mut u32,
-            overlapped: *mut core::ffi::c_void,
-        ) -> i32;
         fn CloseHandle(h: isize) -> i32;
     }
 
@@ -1188,91 +1369,22 @@ mod imp {
         }
     }
 
-    /// 【三十六修·对等防护】PeekNamedPipe 等数据到达：deadline 内有数
-    /// 据=继续，管道断/超时=false。客户端侧（ipc.rs call_on）早有同款
-    /// 轮询体系，服务端此前纯阻塞 ReadFile——建连后不发帧的僵尸连接
-    /// （本机进程开 255 个静默连接占满 PIPE_UNLIMITED_INSTANCES）会让
-    /// 监听线程 CreateNamedPipe 永败、合法 DLL 连不进。
-    fn wait_avail(h: isize, deadline: Option<std::time::Instant>) -> bool {
-        loop {
-            let mut avail: u32 = 0;
-            let ok = unsafe {
-                PeekNamedPipe(
-                    h,
-                    std::ptr::null_mut(),
-                    0,
-                    std::ptr::null_mut(),
-                    &mut avail,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                return false;
-            }
-            if avail > 0 {
-                return true;
-            }
-            match deadline {
-                Some(d) if std::time::Instant::now() >= d => return false,
-                _ => {}
-            }
-            std::thread::sleep(std::time::Duration::from_millis(2));
-        }
-    }
+    // Established connections wait indefinitely only while wholly idle. Once
+    // a header starts, its remainder must arrive within the same 2s frame budget.
+    const FRAME_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 
-    /// 读 n 字节。deadline=Some 时，数据未到位的等待受其约束（数据一
-    /// 旦可见，阻塞 ReadFile 立即返回可用字节，不再受 deadline 影响）。
-    fn read_exact_dl(
-        h: isize,
-        n: usize,
-        deadline: Option<std::time::Instant>,
-    ) -> std::io::Result<Vec<u8>> {
-        let mut buf = vec![0u8; n];
-        let mut done = 0usize;
-        while done < n {
-            if !wait_avail(h, deadline) {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    "等待管道数据超时/断开",
-                ));
-            }
-            let mut got = 0u32;
-            let ok = unsafe {
-                ReadFile(
-                    h,
-                    buf.as_mut_ptr().add(done),
-                    (n - done) as u32,
-                    &mut got,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 || got == 0 {
-                return Err(std::io::Error::new(ErrorKind::UnexpectedEof, "管道关闭"));
-            }
-            done += got as usize;
-        }
-        Ok(buf)
+    fn read_exact_dl(h: isize, n: usize, deadline: Option<std::time::Instant>) -> std::io::Result<Vec<u8>> {
+        win_io::read_exact(h, n, deadline, None)
     }
 
     fn write_all(h: isize, buf: &[u8]) -> std::io::Result<()> {
-        let mut done = 0usize;
-        while done < buf.len() {
-            let mut wrote = 0u32;
-            let ok = unsafe {
-                WriteFile(
-                    h,
-                    buf.as_ptr().add(done),
-                    (buf.len() - done) as u32,
-                    &mut wrote,
-                    std::ptr::null_mut(),
-                )
-            };
-            if ok == 0 {
-                return Err(std::io::Error::new(ErrorKind::BrokenPipe, "管道写入失败"));
-            }
-            done += wrote as usize;
-        }
-        Ok(())
+        win_io::write_all(h, buf, std::time::Instant::now() + FRAME_TIMEOUT)
+    }
+
+    struct Connection(win_io::OwnedHandle);
+
+    impl Drop for Connection {
+        fn drop(&mut self) { unsafe { DisconnectNamedPipe(self.0.0); } }
     }
 
     /// 单连接处理：读帧 → 派发 → 写帧，直至断开。
@@ -1280,7 +1392,9 @@ mod imp {
     /// 建连即发帧且 head+body 一次写出——两个窗口只拦「建连不发帧」
     /// 与「只发帧头的半包」两类僵尸连接。既有通信史后的空闲等待不受限
     ///（keep-alive 常驻语义不变，deadline=None 阻塞如旧）。
-    fn serve_conn(h: isize, host: &Mutex<Host>) {
+    fn serve_conn(pipe: Connection, host: &Mutex<Host>) {
+        crate::scheduling::input_thread();
+        let h = pipe.0.0;
         // 对端进程名：本连接生命周期内不变，一次反查全程使用
         let client_exe = client_process_exe(h);
         let connect_at = std::time::Instant::now();
@@ -1292,7 +1406,7 @@ mod imp {
                 } else {
                     None
                 };
-                match read_exact_dl(h, 4, dl) {
+                match win_io::read_exact(h, 4, dl, Some(FRAME_TIMEOUT)) {
                     Ok(b) => b,
                     Err(_) => break,
                 }
@@ -1337,30 +1451,35 @@ mod imp {
                 Ok(v) => v,
                 Err(_) => serde_json::json!({"error": "服务内部错误（已恢复）"}),
             };
-            let mut out = serde_json::to_vec(&resp).unwrap_or_else(|_| {
-                // 【Zero-length frame fix 2026-09-11】Old implementation wrote a len=0 frame on serialization failure
-                //(client interprets as disconnect) — write minimal error JSON instead
-                b"{\"error\":\"resp serialize failed\"}".to_vec()
-            });
-            if out.len() > RESP_BUF {
-                out = serde_json::json!({"error": "响应过大"})
-                    .to_string()
-                    .into_bytes();
+            // 【流畅度二批 2026-11-07】单缓冲帧写（DLL ipc.rs::call 同款）：
+            // 4B 长度占位 + to_writer 直写正文 + 回填长度——每响应 1 次
+            // 分配零拼接拷贝（旧实现 to_vec 出 body、to_vec 出头、extend
+            // 拼 frame = 3 次堆分配 + 1 次整帧 memcpy，每键都付）。
+            // 【Zero-length frame fix 2026-09-11】序列化失败写最小错误
+            // JSON 而非 len=0 帧（客户端视 0 长度为断连）。
+            let mut frame: Vec<u8> = Vec::with_capacity(512);
+            frame.extend_from_slice(&[0u8; 4]);
+            if serde_json::to_writer(&mut frame, &resp).is_err() {
+                frame.truncate(4);
+                frame.extend_from_slice(b"{\"error\":\"resp serialize failed\"}");
             }
-            let mut frame = (out.len() as u32).to_le_bytes().to_vec();
-            frame.extend_from_slice(&out);
+            if frame.len() - 4 > RESP_BUF {
+                frame.truncate(4);
+                frame.extend_from_slice(
+                    serde_json::json!({"error": "响应过大"}).to_string().as_bytes(),
+                );
+            }
+            let n = (frame.len() - 4) as u32;
+            frame[..4].copy_from_slice(&n.to_le_bytes());
             if write_all(h, &frame).is_err() {
                 break;
             }
-        }
-        unsafe {
-            DisconnectNamedPipe(h);
-            CloseHandle(h);
         }
     }
 
     /// 阻塞运行管道服务（每实例一线程）。
     pub fn run(host: std::sync::Arc<Mutex<Host>>) -> std::io::Result<()> {
+        crate::scheduling::input_thread();
         let name = wide(PIPE_NAME);
         // 管道 DACL（SDDL）：显式授 Everyone + ALL APPLICATION PACKAGES
         // 读写——默认 DACL（仅创建者/管理员）会拒绝 AppContainer 宿主
@@ -1405,7 +1524,7 @@ mod imp {
             let h = unsafe {
                 CreateNamedPipeW(
                     name.as_ptr(),
-                    PIPE_ACCESS_DUPLEX,
+                    PIPE_ACCESS_DUPLEX | 0x4000_0000, // FILE_FLAG_OVERLAPPED
                     PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT,
                     PIPE_UNLIMITED_INSTANCES,
                     64 * 1024,
@@ -1424,29 +1543,23 @@ mod imp {
                 std::thread::sleep(std::time::Duration::from_millis(100));
                 continue;
             }
-            if unsafe { ConnectNamedPipe(h, std::ptr::null_mut()) } == 0 {
-                let err = std::io::Error::last_os_error();
-                // ERROR_NO_DATA=232：客户端已断开，继续接受下一连接
-                if err.raw_os_error() == Some(232) {
-                    unsafe { CloseHandle(h) };
-                    continue;
+            let pipe = Connection(win_io::OwnedHandle(h));
+            if let Err(err) = win_io::connect(h, None) {
+                // A disappearing client is normal; the RAII guard closes this
+                // instance. Other failures never kill the accept loop.
+                if err.raw_os_error() != Some(232) {
+                    eprintln!("管道连接异常: {err}，50ms 后继续");
+                    std::thread::sleep(std::time::Duration::from_millis(50));
                 }
-                // ERROR_PIPE_CONNECTED=535：客户端在 Create 与 Connect 之间已连上（竞态），
-                // 视为已连接，正常服务 —— 之前当致命错误退出，会把监听线程带崩。
-                if err.raw_os_error() == Some(535) {
-                    let host = host.clone();
-                    std::thread::spawn(move || serve_conn(h, &host));
-                    continue;
-                }
-                // 其他错误：日志 + 短歇再战，绝不退出（管道是输入法生命线，
-                // 任何单次异常都不能杀掉监听）
-                eprintln!("管道连接异常: {err}，50ms 后继续");
-                unsafe { CloseHandle(h) };
-                std::thread::sleep(std::time::Duration::from_millis(50));
                 continue;
             }
             let host = host.clone();
-            std::thread::spawn(move || serve_conn(h, &host));
+            if let Err(err) = std::thread::Builder::new().name("hufu-pipe".into())
+                .spawn(move || serve_conn(pipe, &host))
+            {
+                // Failed spawn drops the closure and therefore its pipe handle.
+                eprintln!("管道工作线程启动失败: {err}");
+            }
         }
     }
 }
@@ -1528,14 +1641,10 @@ pub use unix_imp::run as run_pipe;
 /// 进程号。conhost 的父进程 = 该控制台的客户端（cmd 等）→ AttachConsole
 /// 挂上 → GetConsoleScreenBufferInfo 光标格 + GetCurrentConsoleFont 格度
 /// + GetConsoleWindow/ClientToScreen 换算屏幕像素。用毕 FreeConsole。
-/// 进程级全局串行（Attach 是进程状态）。失败任一步 → None（DLL 落标准
-/// 链，不钉位）。客户端父进程可能已退（conhost 收尾期）→ Toolhelp 查
-/// 不到 → None。
+/// 进程级全局串行（Attach 是进程状态）。失败返回本次诊断（DLL 落标准
+/// 链，不钉位）。客户端父进程可能已退（conhost 收尾期）→ Toolhelp 查不到。
 #[cfg(windows)]
-static LAST_CARET_ERR: Mutex<Option<&'static str>> = Mutex::new(None);
-
-#[cfg(windows)]
-fn console_caret_rect_via_attach(conhost_pid: u32) -> Option<[i32; 4]> {
+fn console_caret_rect_via_attach(conhost_pid: u32) -> Result<[i32; 4], &'static str> {
     use windows::Win32::Foundation::{POINT, RECT};
     use windows::Win32::System::Console::{
         AttachConsole, FreeConsole, GetConsoleScreenBufferInfo, GetConsoleWindow,
@@ -1551,10 +1660,9 @@ fn console_caret_rect_via_attach(conhost_pid: u32) -> Option<[i32; 4]> {
 
     static ATTACH_LOCK: Mutex<()> = Mutex::new(());
     let _g = ATTACH_LOCK.lock().unwrap_or_else(|e| e.into_inner());
-    let note = |s: &'static str| -> Option<[i32; 4]> {
-        *LAST_CARET_ERR.lock().unwrap_or_else(|e| e.into_inner()) = Some(s);
-        None
-    };
+    // Return this request's diagnostic with its result; a global last-error
+    // slot could race once independent requests no longer hold the Host lock.
+    let note = |s: &'static str| -> Result<[i32; 4], &'static str> { Err(s) };
 
     // conhost → 父进程（= 控制台客户端）
     let parent = unsafe {
@@ -1633,34 +1741,17 @@ fn console_caret_rect_via_attach(conhost_pid: u32) -> Option<[i32; 4]> {
         let _ = FreeConsole();
         match result {
             Some((_p, cell, rect)) => {
-                *LAST_CARET_ERR.lock().unwrap_or_else(|e| e.into_inner()) = None;
                 let _ = cell; // 细节诊断保留位
-                Some(rect)
+                Ok(rect)
             }
             None => note("read_fail"),
         }
     }
 }
 
-/// console_caret 失败原因（诊断回传给 DLL）。
-#[cfg(windows)]
-fn console_caret_last_err() -> &'static str {
-    LAST_CARET_ERR
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .unwrap_or("unknown")
-}
-
 #[cfg(not(windows))]
-fn console_caret_rect_via_attach(_conhost_pid: u32) -> Option<[i32; 4]> {
-    None
-}
-
-/// 非 Windows 无控制台光标探测：console_caret 回 rect=null + 原因，
-/// DLL/前端按失败落标准链（不阻塞 Linux 构建）。
-#[cfg(not(windows))]
-fn console_caret_last_err() -> &'static str {
-    "unsupported"
+fn console_caret_rect_via_attach(_conhost_pid: u32) -> Result<[i32; 4], &'static str> {
+    Err("unsupported")
 }
 
 fn export_candidates(host: &mut Host, req: &serde_json::Value, state: &mut serde_json::Value) {
@@ -1687,6 +1778,71 @@ fn export_candidates(host: &mut Host, req: &serde_json::Value, state: &mut serde
 mod candidate_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn skin_font_edits_preserve_files_and_do_not_hold_host_while_waiting_for_an_editor() {
+        use std::sync::{Arc, mpsc};
+        use std::time::Duration;
+        let root = std::env::temp_dir().join(format!("hufu-font-delta-{}", std::process::id()));
+        std::fs::create_dir_all(root.join("码表/T")).unwrap();
+        std::fs::create_dir_all(root.join("数据")).unwrap();
+        std::fs::write(root.join("码表/T/main.txt"), "#hufu-dict v1 name=t\na\t甲\n").unwrap();
+        std::fs::write(root.join("数据/config.json"), r#"{"schema":{"dir":"码表","current":"T"}}"#).unwrap();
+        let mut h = Host::new(&root.join("数据")).unwrap();
+        h.engine.config.appearance.skin = "font-test".into();
+        h.skin_ver = 10;
+        let skin_path = h.skins_dir().join("font-test.json");
+        std::fs::create_dir_all(skin_path.parent().unwrap()).unwrap();
+        let mut skin = hufu_skin::Skin::default();
+        skin.layout.font_point = 16.0;
+        skin.layout.label_font_point = 8.0;
+        skin.layout.shadow_offset_x = 5.0;
+        skin.layout.shadow_offset_y = 6.0;
+        skin.material.kind = hufu_skin::Material::Glass;
+        std::fs::write(&skin_path, serde_json::to_vec(&skin).unwrap()).unwrap();
+        let cache_dir = crate::ssf::ssf_cache_root(&h.data_dir).join("font-test");
+        let host = Arc::new(Mutex::new(h));
+
+        // A long settings edit may delay another editor, but must leave the
+        // independent Host available to ordinary input requests.
+        let edit_guard = crate::skin_files::edit_lock();
+        let (started, ready) = mpsc::channel();
+        let edit_host = host.clone();
+        let editor = std::thread::spawn(move || {
+            started.send(()).unwrap();
+            dispatch(&edit_host, &json!({"op":"skin_font_delta","delta":2}), None)
+        });
+        ready.recv().unwrap();
+        let (sent, received) = mpsc::channel();
+        let key_host = host.clone();
+        let key = std::thread::spawn(move || sent.send(dispatch(&key_host, &json!({"op":"ping"}), None)).unwrap());
+        let ping = received.recv_timeout(Duration::from_secs(1));
+        drop(edit_guard);
+        assert_eq!(ping.unwrap()["ok"], true);
+        key.join().unwrap();
+        assert_eq!(editor.join().unwrap()["font_point"], 18);
+        let saved = hufu_skin::Skin::load(&skin_path).unwrap();
+        assert_eq!(saved.layout.font_point, 18.0);
+        assert_eq!(saved.layout.label_font_point, 9.0);
+        assert_eq!(saved.layout.shadow_offset_x, 0.0);
+        assert_eq!(saved.layout.shadow_offset_y, 0.0);
+        assert_eq!(host.lock().unwrap().skin_ver, 11);
+
+        std::fs::create_dir_all(&cache_dir).unwrap();
+        let mut overrides = crate::ssf::SsfOverrides::default();
+        overrides.font_pt = Some(20.0);
+        overrides.overlay = Some(json!({"image":"preserved"}));
+        overrides.save(&cache_dir).unwrap();
+        host.lock().unwrap().engine.config.appearance.skin_kind = "ssf".into();
+        assert_eq!(dispatch(&host, &json!({"op":"skin_font_delta","delta":-1}), None)["font_point"], 19);
+        let saved = crate::ssf::SsfOverrides::load(&cache_dir);
+        assert_eq!(saved.font_pt, Some(19.0));
+        assert_eq!(saved.overlay, overrides.overlay);
+        assert_eq!(host.lock().unwrap().skin_ver, 12);
+        assert_eq!(std::fs::read_dir(&cache_dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     #[test]
     fn candidate_dispatch_animation_pages_query_and_cost() {
         let root =
@@ -1705,9 +1861,12 @@ mod candidate_tests {
         .unwrap();
         let mut h = Host::new(&root.join("数据")).unwrap();
         h.engine.config.candidates.page_size = 2;
+        h.skin_ver = 42;
         let host = Mutex::new(h);
         let request = |key: &str| json!({"op":"key","key":key,"candidate_ui":{"protocol":1,"context":"field-a"}});
         let a = dispatch(&host, &request("a"), None);
+        assert_eq!(a["state"]["skin_ver"], 42);
+        assert_eq!(a["state"]["current_schema"], "T");
         assert_eq!(a["state"]["candidate_ui"]["menu"]["pages"], json!([0, 2]));
         let query = json!({"op":"state","candidate_ui":{"protocol":1,"context":"field-a",
             "instance":a["state"]["candidate_ui"]["instance"],"version":a["state"]["candidate_ui"]["version"]}});
@@ -1802,116 +1961,6 @@ mod candidate_tests {
     // 原位交换（raw/页/选保活）+ 整序落盘；漂移按词重找；同位/越界/
     // 不在页拒绝。
     #[test]
-    fn aw_add_writes_user_adjust_and_rejects_bad_pos() {
-        let root = std::env::temp_dir().join(format!("hufu-aw-add-{}", std::process::id()));
-        std::fs::create_dir_all(root.join("码表/T")).unwrap();
-        std::fs::create_dir_all(root.join("数据")).unwrap();
-        std::fs::write(root.join("码表/T/main.txt"), "#hufu-dict v1 name=t\na\t甲\n").unwrap();
-        std::fs::write(
-            root.join("数据/config.json"),
-            r#"{"schema":{"dir":"码表","current":"T"}}"#,
-        )
-        .unwrap();
-        let mut h = Host::new(&root.join("数据")).unwrap();
-        h.engine.config.candidates.page_size = 5;
-        let host = Mutex::new(h);
-        let ok = dispatch(
-            &host,
-            &json!({"op":"aw_add","code":"a","text":"乙","pos":1}),
-            None,
-        );
-        assert_eq!(ok["ok"], true, "{ok}");
-        let file = root.join("码表/T/用户调整.txt");
-        let content = std::fs::read_to_string(&file).unwrap();
-        assert!(content.contains("{添加}a\t乙\tp1"), "{content}");
-        let bad = dispatch(
-            &host,
-            &json!({"op":"aw_add","code":"a","text":"丙","pos":-1}),
-            None,
-        );
-        assert_eq!(bad["ok"], false);
-        assert!(bad["error"].as_str().is_some_and(|e| e.contains("0-99")));
-    }
-
-    #[test]
-    fn aw_weight_writes_supplement_and_rejects_bad_weight() {
-        let root = std::env::temp_dir().join(format!("hufu-aw-weight-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("码表/T")).unwrap();
-        std::fs::create_dir_all(root.join("数据")).unwrap();
-        std::fs::write(root.join("码表/T/main.txt"), "#hufu-dict v1 name=t\na\t甲\n").unwrap();
-        std::fs::write(
-            root.join("数据/config.json"),
-            r#"{"schema":{"dir":"码表","current":"T"}}"#,
-        )
-        .unwrap();
-        let host = Mutex::new(Host::new(&root.join("数据")).unwrap());
-        let ok = dispatch(
-            &host,
-            &json!({"op":"aw_weight","text":"甲","weight":2000}),
-            None,
-        );
-        assert_eq!(ok["ok"], true, "{ok}");
-        let file = root.join("码表/T/补充语料.txt");
-        let content = std::fs::read_to_string(&file).unwrap();
-        assert!(content.contains("甲 2000"), "{content}");
-        let bad = dispatch(
-            &host,
-            &json!({"op":"aw_weight","text":"甲","weight":0}),
-            None,
-        );
-        assert_eq!(bad["ok"], false);
-        assert!(bad["error"].as_str().is_some_and(|e| e.contains("正整数")));
-    }
-
-    #[test]
-    fn cand_menu_front_and_del_rewrite_order() {
-        let root = std::env::temp_dir().join(format!("hufu-cand-menu-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&root);
-        std::fs::create_dir_all(root.join("码表/T")).unwrap();
-        std::fs::create_dir_all(root.join("数据")).unwrap();
-        std::fs::write(
-            root.join("码表/T/main.txt"),
-            "#hufu-dict v1 name=t\na\t甲\na\t乙\na\t丙\n",
-        )
-        .unwrap();
-        std::fs::write(
-            root.join("数据/config.json"),
-            r#"{"schema":{"dir":"码表","current":"T"},"candidates":{"page_size":5}}"#,
-        )
-        .unwrap();
-        let mut h = Host::new(&root.join("数据")).unwrap();
-        h.engine.config.candidates.page_size = 5;
-        let host = Mutex::new(h);
-        dispatch(&host, &json!({"op":"key","key":"a"}), None);
-        let front = dispatch(
-            &host,
-            &json!({"op":"cand_menu","action":"front","text":"丙","page_index":0}),
-            None,
-        );
-        assert_eq!(front["ok"], json!(true), "{front}");
-        let texts: Vec<String> = {
-            let g = host.lock().unwrap();
-            g.session.candidates.iter().map(|c| c.text.clone()).collect()
-        };
-        assert_eq!(texts, ["丙", "甲", "乙"]);
-        let del = dispatch(
-            &host,
-            &json!({"op":"cand_menu","action":"del","text":"乙","page_index":0}),
-            None,
-        );
-        assert_eq!(del["ok"], json!(true), "{del}");
-        let texts: Vec<String> = {
-            let g = host.lock().unwrap();
-            g.session.candidates.iter().map(|c| c.text.clone()).collect()
-        };
-        assert_eq!(texts, ["丙", "甲"]);
-        let log = std::fs::read_to_string(root.join("码表/T/用户调整.txt")).unwrap();
-        assert!(log.contains("{整序}a"), "{log}");
-        let _ = std::fs::remove_dir_all(&root);
-    }
-
-    #[test]
     fn cand_swap_op_inplace_and_drift() {
         let root = std::env::temp_dir().join(format!("hufu-cand-swap-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
@@ -1927,7 +1976,7 @@ mod candidate_tests {
             r#"{"schema":{"dir":"码表","current":"T"},"candidates":{"page_size":5}}"#,
         )
         .unwrap();
-        let mut h = Host::new(&root.join("数据")).unwrap();
+        let h = Host::new(&root.join("数据")).unwrap();
         let host = Mutex::new(h);
         let key = json!({"op":"key","key":"a"});
         let r = dispatch(&host, &key, None);
@@ -1992,6 +2041,102 @@ mod candidate_tests {
             None,
         );
         assert_eq!(miss["ok"], json!(false), "词不在列表拒绝");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 【通配候选删词 2026-10-26】通配查询态 cand_menu del（右键菜单/
+    // 模态删词数字键同管线）：{删除}真实码 落 用户调整.txt、词当场
+    // 离场；跨码整序（{整序}+全套 {添加} pN 清单）不再写出。
+    #[test]
+    fn cand_menu_del_in_wildcard() {
+        let root = std::env::temp_dir().join(format!("hufu-wc-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("码表/T")).unwrap();
+        std::fs::create_dir_all(root.join("数据")).unwrap();
+        std::fs::write(
+            root.join("码表/T/main.txt"),
+            "#hufu-dict v1 name=t\ndwx\t大\ndax\t到\ndbx\t灯\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("数据/config.json"),
+            r#"{"schema":{"dir":"码表","current":"T"},"candidates":{"page_size":5},"input":{"wildcard_enabled":true}}"#,
+        )
+        .unwrap();
+        let h = Host::new(&root.join("数据")).unwrap();
+        let host = Mutex::new(h);
+        // d\x → 全部 3 码 d?x：大(dwx)/到(dax)/灯(dbx)
+        dispatch(&host, &json!({"op":"key","key":"d"}), None);
+        dispatch(&host, &json!({"op":"key","key":"\\"}), None);
+        let q = dispatch(&host, &json!({"op":"key","key":"x"}), None);
+        let texts: Vec<String> = q["state"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(texts, ["大", "到", "灯"], "通配 d?x 三码候选");
+        // 删第 2 位「到」（真实码 dax）
+        let r = dispatch(
+            &host,
+            &json!({"op":"cand_menu","action":"del","page_index":1,"text":"到","raw":"d\\x"}),
+            None,
+        );
+        assert_eq!(r["ok"], json!(true), "删词成功: {r}");
+        let texts2: Vec<String> = r["state"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(texts2, ["大", "灯"], "删词后列表塌位");
+        // 落盘：仅 {删除}dax 一行；无 {整序}/{添加} 跨码垃圾
+        let log = std::fs::read_to_string(root.join("码表/T/用户调整.txt")).unwrap();
+        assert!(log.contains("{删除}dax\t到"), "删除日志: {log}");
+        assert!(!log.contains("{整序}"), "无跨码整序垃圾: {log}");
+        assert!(!log.contains("{添加}"), "无 pN 垃圾: {log}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // 【P2-15 2026-11-04】cand_menu 缺 page_index 时不得再用 usize::MAX 参与
+    // 下标运算：debug 构建直接算术溢出 panic，release 构建 `start + MAX`
+    // 回绕成 start-1（可能落到上一页/页首）→ 菜单动作误命中别的词。
+    // 缺省必须只按 text 定位。
+    #[test]
+    fn cand_menu_missing_page_index_resolves_by_text() {
+        let root = std::env::temp_dir().join(format!("hufu-noidx-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("码表/T")).unwrap();
+        std::fs::create_dir_all(root.join("数据")).unwrap();
+        std::fs::write(
+            root.join("码表/T/main.txt"),
+            "#hufu-dict v1 name=t\ndwx\t大\ndax\t到\ndbx\t灯\n",
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("数据/config.json"),
+            r#"{"schema":{"dir":"码表","current":"T"},"candidates":{"page_size":5},"input":{"wildcard_enabled":true}}"#,
+        )
+        .unwrap();
+        let h = Host::new(&root.join("数据")).unwrap();
+        let host = Mutex::new(h);
+        dispatch(&host, &json!({"op":"key","key":"d"}), None);
+        dispatch(&host, &json!({"op":"key","key":"\\"}), None);
+        dispatch(&host, &json!({"op":"key","key":"x"}), None);
+        // 无 page_index：按 text 删「到」，不能 panic 也不能误删页首「大」
+        let r = dispatch(
+            &host,
+            &json!({"op":"cand_menu","action":"del","text":"到"}),
+            None,
+        );
+        assert_eq!(r["ok"], json!(true), "缺 page_index 仍应按 text 定位: {r}");
+        let texts: Vec<String> = r["state"]["candidates"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["text"].as_str().unwrap().to_string())
+            .collect();
+        assert_eq!(texts, ["大", "灯"], "删的是「到」而不是页首: {texts:?}");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

@@ -19,8 +19,10 @@ pub struct CandFrame {
     pub items: Vec<(String, String)>,
     pub raw: String,
     pub selected: usize,
-    /// 用户皮肤（与 DLL 自绘窗同一份 JSON；server 按同字段渲染）
-    pub skin: serde_json::Value,
+    /// 用户皮肤（与 DLL 自绘窗同一份 JSON；server 按同字段渲染）。
+    /// 【T1-3 2026-11-07】改 Arc 共享：动图皮皮肤 JSON 可达 MB 级，
+    /// 逐帧 Value 深克隆是代画宿主毫秒级抖动主源——缓存与帧共享同一份。
+    pub skin: std::sync::Arc<serde_json::Value>,
 }
 
 static FRAME: Mutex<Option<CandFrame>> = Mutex::new(None);
@@ -397,8 +399,24 @@ fn composite_text(
 /// 【DPI 修复 2026-09-11】旧实现把 96-DPI 逻辑像素当物理像素——
 /// 150%/200% 屏候选窗整体偏小、与 candwin2 观感不一致。全部布局
 /// 值统一乘 scale（与 candwin2 的位图×scale 同语义）。
+pub fn render_preview(
+    skin: serde_json::Value,
+    items: Vec<(String, String)>,
+    raw: &str,
+    selected: usize,
+    scale: f32,
+) -> (i32, i32, Vec<u8>, i32) {
+    let frame = CandFrame {
+        items,
+        raw: raw.to_string(),
+        selected,
+        skin: std::sync::Arc::new(skin),
+    };
+    render_frame(&frame, scale)
+}
+
 fn render_frame(f: &CandFrame, scale: f32) -> (i32, i32, Vec<u8>, i32) {
-    let skin = &f.skin;
+    let skin = &*f.skin;
     let s = scale.max(0.5).min(4.0);
 
     // ── 皮肤参数（与 candwin2 show() 同公式）──
@@ -1216,7 +1234,7 @@ mod shadow_gate_tests {
             ],
             raw: "g".to_string(),
             selected: 0,
-            skin,
+            skin: std::sync::Arc::new(skin),
         }
     }
 
@@ -1295,7 +1313,7 @@ mod shadow_gate_tests {
         let skin = serde_json::json!({
             "skin": { "layout": { "shadow_radius": 0.0 } }
         });
-        let (w, _h, _px, m) = render_frame(&frame_with(skin), 1.0);
+        let (_w, _h, _px, m) = render_frame(&frame_with(skin), 1.0);
         assert_eq!(m, 0, "radius=0 时必须零阴影边距");
     }
 }

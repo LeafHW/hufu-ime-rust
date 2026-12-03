@@ -13,6 +13,13 @@ struct RerankJob {
     cands: Vec<String>,
 }
 
+/// A settings write prepares expensive resources while no Host guard is held.
+pub struct PreparedConfig {
+    original_current: String,
+    schema: Option<std::io::Result<hufu_engine::PreparedSchema>>,
+    assets: Option<hufu_engine::PreparedGlobalAssets>,
+}
+
 /// 嵌入的官方皮肤（编译期打包，数据目录损坏/清空也能恢复全套）
 /// 【用户定稿】保留 4 款定稿 + 5 款新配色（青瓷/暮山紫/沧海/柿柚/松烟）
 /// 【2026-09-08 模块级】供 install_official_skins（缺失自愈）与
@@ -107,22 +114,19 @@ const OFFICIAL_SKINS: &[(&str, &str)] = &[
     // 排除」工作，内嵌没了自然全量带/或删了就没有）。
 ];
 
-/// 【系统自带 ssf 2026-10-16】用户拍板：三款 .ssf 内置为系统自带
+/// 【系统自带 ssf 2026-10-16】用户拍板：.ssf 内置为系统自带
 ///（official-ssf/ 随 git 与二进制分发，缺失自愈落盘）——此前「.ssf
 /// 完全用户自管理、绝不内置」的红线针对的是**搜狗官方皮肤**（版权）；
-/// 这几款是用户自备授权的虎符系皮肤（虎纹奶油/蜜桃虎娘/鲸鱼娘/秋风
-/// 知我意）。已存在的不覆盖（用户导入的同名更新优先）。
-/// 【虎娘新传全家桶 2026-10-18】虎娘（tigirl）官方目录 12 款中尚未
-/// 进虎符的 8 款一并内置（元气/雨竹听风/雪夜铃兰/霓虹电玩/桂月团圆/
-/// 柚光汽水/幽焰小恶魔/虎兄贵-健身——font140 校准 + 生产 PNG 版）；
-/// 旧名 3 款（虎纹奶油/蜜桃虎娘/鲸鱼娘）与虎娘新版同为当期产物
-///（仅 skin_name 命名差异），保留旧名不动用户已选引用。虎娘的
-/// 小喵风扇（搜狗商店皮肤）与 smile/默认（测试件）不随包。
+/// 内置的都是用户自备授权的虎符系皮肤。已存在的不覆盖（用户导入的
+/// 同名更新优先）。鲸鱼娘.ssf 与虎娘新版「蓝鲸雪语」同款、仅
+/// skin_name 命名差异，保留旧名不动用户已选引用。
+/// 【ssf 瘦身 2026-10-18 用户拍板】14→5 款：保留蜜桃虎娘/鲸鱼娘（蓝
+/// 鲸雪语）/绯绒小恶魔/莓糖小恶魔，其余 10 款（虎纹奶油/秋风
+/// 知我意/元气/雪夜铃兰/霓虹电玩/桂月团圆/柚光汽水/幽焰小恶魔/虎兄
+/// 贵-健身）退出内置，exe 约 -18.3MB。磁盘上的旧副本（历史自愈产物）
+/// 不再是官方件：升级不覆盖也不清，用户手删即净；export 按「与内嵌
+/// 相同才排除」工作，内嵌没了自然全量带（语义同上方夜莺/夜桜退役）。
 const OFFICIAL_SSF: &[(&str, &[u8])] = &[
-    (
-        "虎纹奶油.ssf",
-        include_bytes!("../official-ssf/虎纹奶油.ssf"),
-    ),
     (
         "蜜桃虎娘.ssf",
         include_bytes!("../official-ssf/蜜桃虎娘.ssf"),
@@ -130,38 +134,6 @@ const OFFICIAL_SSF: &[(&str, &[u8])] = &[
     (
         "鲸鱼娘.ssf",
         include_bytes!("../official-ssf/鲸鱼娘.ssf"),
-    ),
-    (
-        "秋风知我意.ssf",
-        include_bytes!("../official-ssf/秋风知我意.ssf"),
-    ),
-    (
-        "虎娘-元气.ssf",
-        include_bytes!("../official-ssf/虎娘-元气.ssf"),
-    ),
-    (
-        "虎娘-雨竹听风.ssf",
-        include_bytes!("../official-ssf/虎娘-雨竹听风.ssf"),
-    ),
-    (
-        "虎娘-雪夜铃兰.ssf",
-        include_bytes!("../official-ssf/虎娘-雪夜铃兰.ssf"),
-    ),
-    (
-        "虎娘-霓虹电玩.ssf",
-        include_bytes!("../official-ssf/虎娘-霓虹电玩.ssf"),
-    ),
-    (
-        "虎娘-桂月团圆.ssf",
-        include_bytes!("../official-ssf/虎娘-桂月团圆.ssf"),
-    ),
-    (
-        "虎娘-柚光汽水.ssf",
-        include_bytes!("../official-ssf/虎娘-柚光汽水.ssf"),
-    ),
-    (
-        "虎娘-幽焰小恶魔.ssf",
-        include_bytes!("../official-ssf/虎娘-幽焰小恶魔.ssf"),
     ),
     // 【绯绒/莓糖收编 2026-10-18 用户拍板】用户自弄的两张小恶魔随包
     // 官方化（原先装在用户皮肤目录，export 恒带 7.4MB base64——内置
@@ -174,10 +146,6 @@ const OFFICIAL_SSF: &[(&str, &[u8])] = &[
     (
         "虎娘-莓糖小恶魔.ssf",
         include_bytes!("../official-ssf/虎娘-莓糖小恶魔.ssf"),
-    ),
-    (
-        "虎兄贵-健身.ssf",
-        include_bytes!("../official-ssf/虎兄贵-健身.ssf"),
     ),
 ];
 
@@ -252,6 +220,21 @@ pub struct Host {
     pub addword_ph: bool,
 }
 
+/// 备份坏配置（优先 rename；失败退回 copy），返回备份路径。
+/// 【P0-2 2026-11-03】启动兜底用：config.json 损坏或方案目录缺失时，
+/// 不能让 server 直接 exit(1)——先保住用户原文件再以默认配置启动。
+fn backup_config_file(path: &Path) -> PathBuf {
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis())
+        .unwrap_or(0);
+    let bak = path.with_file_name(format!("config.json.bak-{stamp}"));
+    if std::fs::rename(path, &bak).is_err() {
+        let _ = std::fs::copy(path, &bak);
+    }
+    bak
+}
+
 impl Host {
     pub fn new(data_dir: &Path) -> std::io::Result<Host> {
         // 【性能插桩】启动阶段毫秒戳（diag/startup-trace.txt；常开开销≈0）
@@ -269,14 +252,50 @@ impl Host {
             }
         };
         let config_path = data_dir.join("config.json");
-        let config = if config_path.exists() {
-            let c = Config::load(&config_path)?;
-            mark("config", &t0);
-            c
+        let (mut config, mut recovered) = if config_path.exists() {
+            match Config::load(&config_path) {
+                Ok(c) => {
+                    mark("config", &t0);
+                    (c, false)
+                }
+                Err(e) => {
+                    // 【P0-2 2026-11-03】坏 config 不能让输入法整体瘫痪：
+                    // 保留原文件为 .bak，用默认配置继续启动。
+                    let bak = backup_config_file(&config_path);
+                    eprintln!(
+                        "config.json 装载失败（{e}），已备份为 {}，改用默认配置启动",
+                        bak.display()
+                    );
+                    (Config::default(), true)
+                }
+            }
         } else {
-            Config::default()
+            (Config::default(), false)
         };
-        let engine = Engine::new(data_dir, config)?;
+        let engine = match Engine::new(data_dir, config.clone()) {
+            Ok(e) => e,
+            Err(e) => {
+                // 【P0-2 2026-11-03】方案目录被删/损坏时，旧实现让
+                // Host::new 返回错误 → main exit(1) → 打不了字且只能手改
+                // config.json。这里备份现场后按默认方案重试一次。
+                if !config_path.exists() {
+                    return Err(e);
+                }
+                let bak = backup_config_file(&config_path);
+                eprintln!(
+                    "引擎初始化失败（{e}），已备份配置为 {}，改用默认方案重试",
+                    bak.display()
+                );
+                config = Config::default();
+                recovered = true;
+                Engine::new(data_dir, config.clone())?
+            }
+        };
+        if recovered {
+            if let Err(e) = config.save(&config_path) {
+                eprintln!("默认配置写入失败（可忽略，不影响本次启动）: {e}");
+            }
+        }
         mark("engine(含词典)", &t0);
         let mut host = Host {
             candidate_export: Default::default(),
@@ -298,7 +317,7 @@ impl Host {
         };
         host.install_official_skins();
         mark("skins", &t0);
-        // 【系统自带 ssf 2026-10-16】三款内嵌 .ssf 自愈落盘（缺失才写，
+        // 【系统自带 ssf 2026-10-16】内嵌 .ssf 自愈落盘（缺失才写，
         // 用户同名定制优先——与官方 JSON 皮肤同款语义）。
         host.install_official_ssf();
         mark("ssf", &t0);
@@ -322,7 +341,7 @@ impl Host {
         Ok(host)
     }
 
-    /// 【系统自带 ssf 2026-10-16】三款内嵌 .ssf 自愈落盘到 .ssf 皮肤目录
+    /// 【系统自带 ssf 2026-10-16】内嵌 .ssf 自愈落盘到 .ssf 皮肤目录
     ///（与 *.json 同目录混居）。仅缺失时写入；存在不覆盖（用户定制优
     /// 先）。默认出厂不开独立皮肤（config 默认 skin_kind=json、
     /// skin=hufu-moyan，见 hufu-config AppearanceSection::default）。
@@ -509,7 +528,9 @@ impl Host {
     }
 
     /// 模型路径解析：配置值（相对→数据目录）→ 数据目录 models/ 自动探测。
-    fn resolve_rerank_model(&self) -> Option<PathBuf> {
+    /// 【2026-11-01 pub】设置页 /api/sentence/models 显示实际生效的 gguf
+    /// 文件名——用户拖任意名模型进来，页面显示真名而非 config 字面量。
+    pub fn resolve_rerank_model(&self) -> Option<PathBuf> {
         let cfg = &self.engine.config.sentence.rerank;
         if !cfg.enabled {
             return None;
@@ -571,6 +592,9 @@ impl Host {
     pub fn setup_rerank(&mut self) {
         // 关旧：Drop Sender 使 recv 返回 Err → 线程自然退出
         self.rerank_tx = None;
+        // 旧线程可能仍在推理，不能让它把旧模型结果写回新配置的缓存。
+        self.engine.rerank_cache =
+            std::sync::Arc::new(std::sync::Mutex::new(std::collections::HashMap::new()));
         let Some(model) = self.resolve_rerank_model() else {
             eprintln!("神经重排：未启用或模型缺失");
             return;
@@ -583,6 +607,7 @@ impl Host {
         std::thread::Builder::new()
             .name("hufu-rerank".into())
             .spawn(move || {
+                crate::scheduling::inference_thread();
                 // 【线程自愈 2026-09-11】旧实现 panic（坏 GGUF 越界等）→
                 // rerank 线程死亡且无人重建，重排从此哑火直到重启。外层
                 // 监督循环：panic 兜住、落诊断、冷却后整线程重来（引擎随
@@ -606,7 +631,14 @@ impl Host {
                     let _ = std::fs::write(diag_dir.join("rerank-engine.txt"), "rust(fallback)");
                 }
                 let mut model: Option<hufu_rerank::Reranker> = None;
-                let mut model_failed = false;
+                // 【熔断计数 2026-11 / P1-5】旧实现 model_failed: bool —— 一次
+                // 装载失败就在进程生命周期内永久熔断（连模型换好/文件修好都
+                // 不再重试）。改为「失败冷却到点再试」：仍保留失败后不每句
+                // 重试的抗抖动语义，但冷却期（120s）过后会重新装载，并在失败
+                // 日志里带上真实原因（旧实现把 Err 吞成 `_e`）。
+                let mut model_fail_until: Option<std::time::Instant> = None;
+                const MODEL_FAIL_COOLDOWN: std::time::Duration =
+                    std::time::Duration::from_secs(120);
                 if native.is_none() {
                     // 预热：server 启动即后台加载模型并空跑一次前向（触页），
                     // 避免用户首次停顿重排等冷读盘 ~10s（体验即「重排没生效」）。
@@ -618,8 +650,13 @@ impl Host {
                                 let _ = r.score("。", &["预热".to_string()]);
                                 model = Some(r);
                             }
-                            Err(_e) => {
-                                model_failed = true;
+                            Err(e) => {
+                                eprintln!(
+                                    "神经重排：Rust 模型装载失败（{}s 后重试）: {e}",
+                                    MODEL_FAIL_COOLDOWN.as_secs()
+                                );
+                                model_fail_until =
+                                    Some(std::time::Instant::now() + MODEL_FAIL_COOLDOWN);
                             }
                         }
                     }
@@ -696,8 +733,14 @@ impl Host {
                         Err(mpsc::RecvTimeoutError::Disconnected) => break,
                     };
                     idle_secs = 0;
-                    if model_failed {
-                        continue;
+                    // 【熔断冷却 2026-11 / P1-5】冷却未到 = 跳过（不每句重试）；
+                    // 到点自动解除，允许重新装载（换模型/修文件后无需重启）。
+                    if let Some(until) = model_fail_until {
+                        if std::time::Instant::now() < until {
+                            continue;
+                        }
+                        model_fail_until = None;
+                        eprintln!("神经重排：模型装载冷却结束，重新尝试装载");
                     }
                     if !loaded {
                         // 卸载后首任务：重载（1-3s，本句重排迟到）
@@ -753,12 +796,17 @@ impl Host {
                     let scores: Option<Vec<f64>> = if let Some(ns) = &native {
                         Some(ns.score(&cur.ctx, &cur.cands))
                     } else {
-                        if model.is_none() && !model_failed {
+                        if model.is_none() && model_fail_until.is_none() {
                             std::env::set_var("GGUF_LAZY", "1");
                             match hufu_rerank::Reranker::load(&model_path) {
                                 Ok(r) => model = Some(r),
-                                Err(_e) => {
-                                    model_failed = true;
+                                Err(e) => {
+                                    eprintln!(
+                                        "神经重排：Rust 模型装载失败（{}s 后重试）: {e}",
+                                        MODEL_FAIL_COOLDOWN.as_secs()
+                                    );
+                                    model_fail_until =
+                                        Some(std::time::Instant::now() + MODEL_FAIL_COOLDOWN);
                                     continue;
                                 }
                             }
@@ -871,11 +919,16 @@ impl Host {
     /// 导出）。当前方案用运行态（含本会话调频）；其它方案从磁盘重载
     ///（含其用户调整/用户词）。输出 数据\码表导出\<方案名> <yyyyMMdd-HHmm>.txt，
     /// 返回 (路径, 行数)。
-    pub fn export_schema(
+    /// 导出计划快照。【流畅度二批 2026-11-07】两段式：本方法在锁内
+    /// 只做参数判定+运行态克隆/路径计算（当前方案 clone 一次性几十
+    /// ms，Arc 字段共享码表）；秒级的全表格式化+写盘由 export_execute
+    /// 在调用方放锁后执行——旧实现全程持锁（设置页/托盘点一次导出
+    /// 即全机按键排队 0.5-数秒）。
+    pub fn export_snapshot(
         &self,
         name: Option<&str>,
         format: &str,
-    ) -> Result<(String, usize), String> {
+    ) -> Result<crate::host::ExportPlan, String> {
         let fmt = export_util::ExportFormat::parse(format);
         let current = self.engine.config.schema.current.clone();
         let target = name
@@ -891,14 +944,33 @@ impl Host {
             if !dir.is_dir() {
                 return Err(format!("方案目录不存在: {target}"));
             }
-            let schema = hufu_dict::Schema::load(&dir).map_err(|e| format!("方案加载失败: {e}"))?;
             let out = self.export_out_path(&target, fmt);
-            let n = export_util::export_one(&schema, &out, fmt)?;
-            return Ok((out.to_string_lossy().into_owned(), n));
+            return Ok(crate::host::ExportPlan::Other(dir, out, fmt));
         }
         let out = self.export_out_path(&target, fmt);
-        let n = export_util::export_one(&self.engine.schema, &out, fmt)?;
-        Ok((out.to_string_lossy().into_owned(), n))
+        // 运行态快照（含会话调频/用户调整）——与旧锁内导出语义逐字一致。
+        Ok(crate::host::ExportPlan::Current(Box::new((
+            self.engine.schema.clone(),
+            out,
+            fmt,
+        ))))
+    }
+
+    /// 两段式第二段（锁外执行）：装载（其他方案）+ 全表格式化写盘。
+    pub fn export_execute(plan: crate::host::ExportPlan) -> Result<(String, usize), String> {
+        match plan {
+            crate::host::ExportPlan::Other(dir, out, fmt) => {
+                let schema =
+                    hufu_dict::Schema::load(&dir).map_err(|e| format!("方案加载失败: {e}"))?;
+                let n = export_util::export_one(&schema, &out, fmt)?;
+                Ok((out.to_string_lossy().into_owned(), n))
+            }
+            crate::host::ExportPlan::Current(boxed) => {
+                let (schema, out, fmt) = *boxed;
+                let n = export_util::export_one(&schema, &out, fmt)?;
+                Ok((out.to_string_lossy().into_owned(), n))
+            }
+        }
     }
 
     /// 导出文件路径：<安装根>\码表导出\<方案名>\<方案名> <yyyyMMdd-HHmm>.txt
@@ -984,7 +1056,7 @@ impl Host {
         // 重排，与真实输入链路不一致。补齐：先应用已到达的重排缓存，
         // 派发在 process_key 之后（与 pipe 同序）。
         self.engine.refresh_rerank(&mut self.session);
-        let outcome = self.engine.process_key(&mut self.session, key);
+        let mut outcome = self.engine.process_key(&mut self.session, key);
         // 跨句文章尾巴：上屏文本滚动进 tail_context（截尾 32 字），
         // 供下一句句首的神经重排作真实语境（空 ctx 时 Qwen 会乱序）。
         if outcome.back > 0 {
@@ -1032,15 +1104,20 @@ impl Host {
         // 落盘（重启保留；与设置页开关同一 config 文件）。
         if self.engine.pending_config_save {
             self.engine.pending_config_save = false;
-            let _ = self.engine.config.save(&self.config_path);
-        }        // 【选重闪帧 2026-10-09】顶层 state 优先透传 outcome.state——选重
+            let _ = self.persist_config();
+        }
+        // 【选重闪帧 2026-10-09】顶层 state 优先透传 outcome.state——选重
         // 上屏的闪帧（旧候选+高亮=选中项）在 outcome.state 里；此处按
         // clear 后会话重建会把候选清成空，闪帧永远到不了 DLL。非闪帧
         //（consumed/passthrough/普通上屏）outcome.state 与重建结果同值
         //（state() 在键处理末尾构建，此后仅动 tail_context，不入状态）。
+        // 【性能 2026-10-26 审计】clone 改 take——outcome 随后整体序列化，
+        // 原实现 state 在响应 JSON 里重复两份（outcome.state + 顶层
+        // state），且多付一次整棵克隆；DLL/bench 只读顶层 state（全仓
+        // 无 outcome.state 消费方），take 后 wire 减半、克隆归零。
         let state = outcome
             .state
-            .clone()
+            .take()
             .unwrap_or_else(|| self.engine.state(&self.session));
         serde_json::json!({ "outcome": outcome, "state": state })
     }
@@ -1049,7 +1126,7 @@ impl Host {
     /// 语义与数字选重一致（学习、无闪帧）；供 Linux fcitx5 前端点击使用，
     /// Windows 前端不走本入口。尾巴记账与 [`Self::process_key`] 同源。
     pub fn select_candidate(&mut self, index: usize) -> serde_json::Value {
-        let outcome = self.engine.select_candidate(&mut self.session, index);
+        let mut outcome = self.engine.select_candidate(&mut self.session, index);
         if let Some(c) = outcome.commit.as_deref() {
             if !c.is_empty() && c != "{加词}" && c != "{隐藏候选}" && c != "{撤回}" {
                 // 【重复上屏只记文字 2026-10-30 三修】与 process_key 同源：
@@ -1067,11 +1144,19 @@ impl Host {
             }
         }
         self.after_ime_op();
+        // 【性能 2026-10-26 审计】同 process_key：clone 改 take。
         let state = outcome
             .state
-            .clone()
+            .take()
             .unwrap_or_else(|| self.engine.state(&self.session));
         serde_json::json!({ "outcome": outcome, "state": state })
+    }
+
+    /// 配置已在内存中修改后的统一落盘入口。即使磁盘写失败，HTTP 旧快照
+    /// 也已失效，不能再次把刚生效的键控开关/方案/皮肤静默覆盖回去。
+    pub fn persist_config(&self) -> std::io::Result<()> {
+        crate::bump_config_rev();
+        self.engine.config.save(&self.config_path)
     }
 
     /// 应用新配置：落盘 + 热更新 + 必要时重装重排。
@@ -1081,7 +1166,54 @@ impl Host {
     /// main::reload_sentence_bg 后台执行。teardown_old=方案变化（旧
     /// 模型词典不符，须先拆）；sentence-only 变化（权重等）保留旧模型
     /// 服务到新模型就位。
-    pub fn apply_config(&mut self, cfg: Config) -> std::io::Result<(bool, bool)> {
+    ///
+    /// Production callers prepare the schema, global annotations and enabled
+    /// conversion dictionaries outside Host. A concurrent schema change rejects
+    /// the entire write before saving; the caller can retry its fresh snapshot.
+    /// None retains synchronous preparation for compatibility callers and tests.
+    pub fn config_needs_preparation(&self, cfg: &Config) -> bool {
+        cfg.schema.current != self.engine.config.schema.current
+            || cfg.schema.dir != self.engine.config.schema.dir
+            || cfg.reverse.scheme != self.engine.config.reverse.scheme
+            || cfg.candidates.split_scheme != self.engine.config.candidates.split_scheme
+            || cfg.opencc != self.engine.config.opencc
+    }
+
+    pub fn prepare_config(
+        data_dir: &Path,
+        original_current: String,
+        cfg: &Config,
+        schema_changed: bool,
+    ) -> PreparedConfig {
+        if schema_changed {
+            PreparedConfig {
+                original_current,
+                schema: Some(Engine::prepare_schema_for(data_dir, cfg, &cfg.schema.current)),
+                assets: None,
+            }
+        } else {
+            PreparedConfig {
+                original_current,
+                schema: None,
+                assets: Some(Engine::prepare_global_assets(data_dir, cfg)),
+            }
+        }
+    }
+
+    pub fn apply_config(
+        &mut self,
+        cfg: Config,
+        mut pre: Option<PreparedConfig>,
+    ) -> std::io::Result<(bool, bool)> {
+        let now_current = self.engine.config.schema.current.clone();
+        if let Some(prepared) = pre.as_ref() {
+            if prepared.original_current != now_current {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock,
+                    "方案在资源预载期间已变化，请重新保存配置",
+                ));
+            }
+        }
         let sentence_changed = cfg.sentence != self.engine.config.sentence;
         let rerank_changed = sentence_changed;
         let schema_changed = cfg.schema.current != self.engine.config.schema.current
@@ -1090,20 +1222,105 @@ impl Host {
         // （注释表数据不变但 split/reverse 换文件；无需换主码表）
         let assets_changed = cfg.reverse.scheme != self.engine.config.reverse.scheme
             || cfg.candidates.split_scheme != self.engine.config.candidates.split_scheme;
+        let conversions_changed = cfg.opencc != self.engine.config.opencc;
+        // 【P0-2 2026-11-03】先验证新方案可装载，再落盘：旧实现先 save
+        // 再 switch_schema，方案目录被删/损坏时磁盘配置已坏，server 重启
+        // exit(1)，输入法整体不可用且无法通过设置页恢复。
+        // 【治本 2026-11-07】预装载兼验证：原实现 Schema::load 验证一遍 +
+        // switch_schema 内部再装一遍（双重装载，大方案 1-2s 持锁）；装载
+        // 结果直接交 apply_schema（纯应用段零装载 IO），单遍装载。口径
+        // 与 switch_schema 完全一致（同一 load_schema_for）。
+        let prepared = if schema_changed {
+            if cfg.schema.current.is_empty() {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "方案名为空",
+                ));
+            }
+            match pre.as_mut().and_then(|p| p.schema.take()) {
+                // 调用方已锁外预装载：直接用（窗口守卫已保证未被弃）。
+                // 错误同样拦在落盘前（与锁内装载同文案）。
+                Some(Ok(s)) => Some(s),
+                Some(Err(e)) => {
+                    return Err(std::io::Error::new(
+                        e.kind(),
+                        format!("方案「{}」无法装载，配置未保存: {e}", cfg.schema.current),
+                    ))
+                }
+                None if pre.is_some() => {
+                    return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock,
+                        "配置在预载期间已变化，请重新保存"));
+                }
+                // Compatibility callers (including standalone tests) may omit
+                // preparation. Production routes preload outside the Host lock.
+                None => Some(
+                    Engine::prepare_schema_for(&self.data_dir, &cfg, &cfg.schema.current)
+                        .map_err(|e| {
+                            std::io::Error::new(
+                                e.kind(),
+                                format!(
+                                    "方案「{}」无法装载，配置未保存: {e}",
+                                    cfg.schema.current
+                                ),
+                            )
+                        })?,
+                ),
+            }
+        } else {
+            None
+        };
+        // Validate before persisting. Stale lock-free preloads cannot write a
+        // configuration whose dictionary/assets belong to another selection.
+        if prepared.as_ref().is_some_and(|p| !p.matches(&self.data_dir, &cfg)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "方案资源预载已过期"));
+        }
+        let assets = if prepared.is_none() && (assets_changed || conversions_changed) {
+            match pre.as_mut().and_then(|p| p.assets.take()) {
+                Some(assets) => Some(assets),
+                None if pre.is_some() => return Err(std::io::Error::new(
+                    std::io::ErrorKind::WouldBlock, "全局资源在预载期间已变化，请重新保存")),
+                None => Some(Engine::prepare_global_assets(&self.data_dir, &cfg)),
+            }
+        } else {
+            None
+        };
+        if assets.as_ref().is_some_and(|p| !p.matches(&self.data_dir, &cfg)) {
+            return Err(std::io::Error::new(std::io::ErrorKind::WouldBlock, "全局资源预载已过期"));
+        }
+        let old_config = self.engine.config.clone();
         cfg.save(&self.config_path)?;
         self.engine.config = cfg;
-        if schema_changed {
+        if let Some(prepared) = prepared {
             let name = self.engine.config.schema.current.clone();
-            if let Err(e) = self.engine.switch_schema(&name) {
+            if let Err(e) = self.engine.apply_prepared_schema(&name, prepared) {
+                // 竞态兜底（验证后目录恰好被删）：回写旧配置，别把磁盘
+                // 留在「保存成功但方案装不上」的坏状态。
+                self.engine.config = old_config.clone();
+                let _ = old_config.save(&self.config_path);
                 return Err(e);
             }
             self.session.clear();
-        } else if assets_changed {
-            self.engine.apply_global_assets();
-            self.session.clear();
+        } else if let Some(assets) = assets {
+            // Already validated against the exact configuration assigned above.
+            let applied = self.engine.apply_prepared_global_assets(assets);
+            debug_assert!(applied);
+            if assets_changed {
+                self.session.clear();
+            }
         }
         if rerank_changed {
             self.setup_rerank();
+        }
+        // 所有 apply_config 调用方（HTTP/pipe/import/sync）共用 CAS 版本，
+        // 否则 HTTP 的旧快照能静默覆盖刚从管道或同步应用的配置。
+        crate::bump_config_rev();
+        #[cfg(windows)]
+        if old_config.trainer.enabled != self.engine.config.trainer.enabled
+            || old_config.trainer.hotkey != self.engine.config.trainer.hotkey
+        {
+            // 老板键字符串变了也必须重注册；此前只比较 enabled，
+            // 设置页改 hotkey 后仍留着旧的 Ctrl+Alt+G 注册。
+            crate::tray::refresh_trainer_shortcut();
         }
         Ok((sentence_changed || schema_changed, schema_changed))
     }
@@ -1124,8 +1341,14 @@ impl Host {
         crate::ssf::list_ssf(&self.data_dir)
     }
 
+    // 【死代码清扫 2026-10-26 审计】unbundle_ssf 包装已删（编译器证实
+    /// 零调用；调用方直接走 crate::ssf::unbundle / host.ssf_bundle）。
+
     /// 取可用 .ssf 皮肤包（缓存优先；源缺失时降级用缓存）。
-    pub fn ssf_bundle(&self, id: &str) -> Result<crate::ssf::SsfBundle, String> {
+    pub fn ssf_bundle(
+        &self,
+        id: &str,
+    ) -> Result<std::sync::Arc<crate::ssf::SsfBundle>, String> {
         crate::ssf::bundle_for(&self.data_dir, id)
     }
 
@@ -1145,7 +1368,16 @@ impl Host {
         eprintln!("ssf 皮肤 {id} 的源文件已删除，回退默认 JSON 皮肤 {fallback}");
         self.engine.config.appearance.skin = fallback;
         self.engine.config.appearance.skin_kind = "json".into();
-        let _ = self.engine.config.save(&self.config_path);
+        let _ = self.persist_config();
+    }
+
+    /// JSON 皮肤列表 + 两个代表色（列表缩略图/概览当前皮肤共用一套配色）：
+    /// (id, name, back_color, hilited_candidate_back_color)。只读文件、不写盘；
+    /// 解析失败回退默认色（与列表展示的「损坏皮肤」一致，不让图标消失）。
+    pub fn list_skins_with_palette(&self) -> Vec<(String, String, String, String)> {
+        // 【T2-4 2026-11-07】实现抽到 crate::list_skins_with_palette_at
+        // （锁外版，逻辑原样迁移），路由侧快照路径后在锁外调用。
+        crate::list_skins_with_palette_at(&self.data_dir)
     }
 
     pub fn list_skins(&self) -> Vec<(String, String)> {
@@ -1270,6 +1502,15 @@ fn civil_from_days(z: i64) -> (i64, u32, u32) {
     (if m <= 2 { y + 1 } else { y }, m, d)
 }
 
+/// 【流畅度二批 2026-11-07】导出计划（两段式导出的锁间载荷）：锁内
+/// export_snapshot 产出，锁外 export_execute 消费。
+pub enum ExportPlan {
+    /// 其他方案：目录 + 输出路径 + 格式（锁外磁盘装载）
+    Other(std::path::PathBuf, std::path::PathBuf, export_util::ExportFormat),
+    /// 当前方案运行态快照（含会话调频）+ 输出路径 + 格式
+    Current(Box<(hufu_dict::Schema, std::path::PathBuf, export_util::ExportFormat)>),
+}
+
 /// 导出码表辅助（host.export_schema 用）。
 mod export_util {
     use hufu_dict::Schema;
@@ -1358,12 +1599,24 @@ mod export_util {
         // 4) 按格式渲染行
         let lines = render(&rows, fmt);
 
-        // 5) 落盘（UTF-8 带 BOM，CRLF）
+        // 5) 落盘
         if let Some(parent) = out_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
-        hufu_dict::parse::write_lines_gb18030(out_path, &lines)
-            .map_err(|e| format!("写文件失败: {e}"))?;
+        if fmt == ExportFormat::Robot {
+            // 【机器人专用 2026-10-26 用户需求】机器消费方按字节直读：
+            // UTF-8 不带 BOM——开头的 EF BB BF 会被部分解析器当成首行
+            // 首码的一部分读成乱码。行尾维持 CRLF（splitlines 类解析器
+            // 通吃）。其余格式维持 UTF-8+BOM（Excel/记事本直开兼容）。
+            let mut text = lines.join("\r\n");
+            text.push_str("\r\n");
+            std::fs::write(out_path, text.as_bytes())
+                .map_err(|e| format!("写文件失败: {e}"))?;
+        } else {
+            // （write_lines_gb18030 名字唬人——实际写 UTF-8 带 BOM + CRLF）
+            hufu_dict::parse::write_lines_gb18030(out_path, &lines)
+                .map_err(|e| format!("写文件失败: {e}"))?;
+        }
         Ok(rows.len())
     }
 
@@ -1750,6 +2003,30 @@ mod export_util {
             // 对照：多多=词\t码（列序相反）
             let dd = render(&rows, ExportFormat::Duoduo);
             assert_eq!(dd[1..], vec!["就\tjhgk".to_string(), "成就\tjhgk".to_string()]);
+        }
+
+        /// 【机器人专用无 BOM 2026-10-26 用户需求】机器消费方按字节直读，
+        /// 导出文件必须 UTF-8 不带 BOM；其余格式维持带 BOM（Excel/记事本
+        /// 直开兼容）。
+        #[test]
+        fn robot_export_utf8_without_bom() {
+            let s = mk_schema_dir();
+            for (fmt, want_bom) in [
+                (ExportFormat::Robot, false),
+                (ExportFormat::Sentence, true),
+                (ExportFormat::Duoduo, true),
+            ] {
+                let p = out_path().with_extension(format!("{fmt:?}.txt"));
+                let n = export_one(&s, &p, fmt).unwrap();
+                assert!(n > 0);
+                let b = std::fs::read(&p).unwrap();
+                assert_eq!(
+                    b.starts_with(&[0xEF, 0xBB, 0xBF]),
+                    want_bom,
+                    "{fmt:?} BOM 头不符预期"
+                );
+                let _ = std::fs::remove_file(&p);
+            }
         }
 
         #[test]

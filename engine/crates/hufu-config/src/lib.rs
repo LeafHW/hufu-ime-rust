@@ -23,6 +23,7 @@ pub struct Config {
     pub opencc: OpenCcSection,
     pub user: UserSection,
     pub keymap: KeymapSection,
+    pub trainer: TrainerSection,
 }
 
 impl Default for Config {
@@ -41,6 +42,32 @@ impl Default for Config {
             opencc: OpenCcSection::default(),
             user: UserSection::default(),
             keymap: KeymapSection::default(),
+            trainer: TrainerSection::default(),
+        }
+    }
+}
+
+/// 跟打器入口开关；关闭不删除独立保存的练习数据。
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct TrainerSection {
+    pub enabled: bool,
+    /// 跟打器全局热键（老板键 toggle：按一次开、再按一次关）。
+    /// 格式：小写、加号分隔，修饰键 ctrl/alt/shift/win 至少一个 + 主键 a-z/0-9/f1-f12，
+    /// 如 "ctrl+alt+g"；空串=禁用热键。解析见 hufu-server trainer::parse_hotkey。
+    #[serde(default = "default_trainer_hotkey")]
+    pub hotkey: String,
+}
+
+fn default_trainer_hotkey() -> String {
+    "ctrl+alt+g".into()
+}
+
+impl Default for TrainerSection {
+    fn default() -> Self {
+        Self {
+            enabled: true,
+            hotkey: default_trainer_hotkey(),
         }
     }
 }
@@ -298,6 +325,12 @@ pub struct CandidatesSection {
     /// 两组合同时完整按住时删词优先。空 = 停用。
     #[serde(default = "CandidatesSection::default_delete_key")]
     pub delete_key: String,
+    /// 【同码异字高亮 2026-10-29】同编码且 ≥3 字的候选互标差异字
+    /// （如 jfus 三候选分别标 你/不要/怎么）。默认关；整句方案恒关
+    ///（模型解码无「完全同码」前提——DLL 侧与整句判据叠加）。
+    /// 设置页「输入与候选」开关。
+    #[serde(default)]
+    pub diff_hl: bool,
 }
 
 impl CandidatesSection {
@@ -329,6 +362,7 @@ impl Default for CandidatesSection {
             delay_comment_ms: 0,
             freq_key: "ctrl".into(),
             delete_key: "ctrl+shift".into(),
+            diff_hl: false,
         }
     }
 }
@@ -437,6 +471,15 @@ pub struct SentenceSection {
     /// HUFU_EARLY_DIVERG_GAP 环境变量优先。
     #[serde(default = "default_diverg_gap")]
     pub early_diverg_gap: f64,
+    /// 【句尾严格护栏 2026-10-22】提交时剩余码 <= 本值时，保护圈宽度强制
+    /// 回到 8.0 分（不受 early_diverg_gap 放宽影响）。依据：1 万句诊断中
+    /// 护栏拦对的 38 次 **100% 落在剩余码 <= 9**（句尾 5~9 码，无后续证据
+    /// 可验证），而其余 39000 次拦截全是误杀（提交文本即正确前缀）。故句
+    /// 中可安全放宽 gap、句尾保持原严格度。0 = 关闭该机制（行为同旧版）。
+    /// 1 万句实测（gap=4 + tail=12）：准率 99.720% 与 gap=8 基线逐句相同，
+    /// 提前上屏覆盖 81.03%→85.92%（+4.89pp），残留 4.50→4.42。
+    #[serde(default = "default_diverg_tail")]
+    pub early_diverg_tail: usize,
     /// 【修1·单字分歧护栏 2026-09-28】同码分歧护栏的单字增量扩展：
     /// 单字上屏也过护栏，但只保护「完整态（!partial）候选、距完整态
     /// 子池池首分差 ≤ early_diverg_gap、且在该字位与稳定前缀分歧」的
@@ -465,7 +508,11 @@ fn default_early_need() -> usize {
 }
 
 fn default_diverg_gap() -> f64 {
-    8.0
+    4.0
+}
+
+fn default_diverg_tail() -> usize {
+    12
 }
 
 fn default_true() -> bool {
@@ -496,9 +543,14 @@ impl Default for SentenceSection {
             // 本机实测调校值五方对齐——Default impl 是新装机首启
             // （config.json 不存在）与 tbench 基准的兜底，此前 2 与
             // 产品定版 3 不一致（bench 口径偏差来源之一）。
+            // 【2026-10-22 条件化护栏定版】guard 默认开 + gap 4.0 +
+            // tail 12：句尾严格(8.0)/句中放宽(4.0)。1 万句实测准率与
+            // gap=8 逐句相同（99.720%），覆盖 +4.89pp。旧版 guard 缺省
+            // 关、gap 8.0。
             early_need: 3,
-            early_diverg_guard: false,
-            early_diverg_gap: 8.0,
+            early_diverg_guard: true,
+            early_diverg_gap: 4.0,
+            early_diverg_tail: 12,
             early_diverg_guard1: true,
             early_diverg_guard3: true,
             weights: SentenceWeights::default(),
@@ -662,6 +714,24 @@ pub struct AppearanceSection {
     /// 立即收窗，其余动效（平移/尺寸/高亮滑动）不受影响。总开关
     /// anim=false 时此项无效（随总开关一并关）。
     pub anim_flash: bool,
+    /// 【逐一候选字号 2026-10】true = 首选候选放大、其余候选缩小；
+    /// false（默认）= 全页同一字号（升级零差异）。基准字号仍是
+    /// `skin.layout.font_point`（本字段只乘比例，不改字号本体）。
+    pub per_cand_font: bool,
+    /// 首选候选字号比例（× 基准字号）。仅 per_cand_font=true 生效。
+    /// 范围 0.50~2.00，设置页 5% 步进；默认 1.00（首选保持原字号）。
+    #[serde(default = "default_first_font_scale")]
+    pub first_font_scale: f32,
+    /// 其余候选字号比例（× 基准字号）。仅 per_cand_font=true 生效。
+    /// 范围 0.50~1.00，设置页 5% 步进；默认 0.70（其余缩小到七成）。
+    #[serde(default = "default_other_font_scale")]
+    pub other_font_scale: f32,
+    /// 【动效·高亮跟随放大 2026-11-03】逐候选字号改为跟随当前选中项：
+    /// true=高亮候选用 first_font_scale、其余用 other_font_scale；
+    /// false=旧行为（钉第 1 候选）。默认 false=老配置零差异；两档比例
+    /// 与「首选放大/其余缩小」共用。只做静态映射，不做逐帧字号插值。
+    #[serde(default)]
+    pub hl_font_scale: bool,
     // 【特效退役 2026-09-22】commit_fx / stamp_font_scale（上屏特效）
     // 字段删除——旧配置文件多余键 serde 自动忽略（同 二十四修 口径）。
     /// 【SSF 皮肤 2026-12】当前皮肤类型："json"（参数化 JSON 皮肤）或
@@ -675,6 +745,17 @@ fn default_skin_kind() -> String {
     "json".into()
 }
 
+/// 【逐候选字号 2026-10】首选放大比例默认值：1.00=首选保持基准字号
+///（用户拍板：开启后只把其余候选缩小，首选不变，视觉上首选自然变大）。
+fn default_first_font_scale() -> f32 {
+    1.00
+}
+
+/// 【逐候选字号 2026-10】其余候选缩小比例默认值：0.70（用户拍板）。
+fn default_other_font_scale() -> f32 {
+    0.70
+}
+
 impl Default for AppearanceSection {
     fn default() -> Self {
         AppearanceSection {
@@ -685,6 +766,10 @@ impl Default for AppearanceSection {
             anim: true,
             anim_speed: 1.0,
             anim_flash: true,
+            per_cand_font: false,
+            first_font_scale: default_first_font_scale(),
+            other_font_scale: default_other_font_scale(),
+            hl_font_scale: false,
             skin_kind: default_skin_kind(),
         }
     }
@@ -696,6 +781,10 @@ pub struct SoundSection {
     pub enabled: bool,
     /// 0–100
     pub volume: u8,
+    /// 音效包名（数据\音效\<pack>\{key,select,commit,page}.wav）。
+    /// 空 = 根目录平铺四件（旧模式/自定义）；包缺失或非法名回退根目录。
+    /// 【2026-10-30 音效包】设置页下拉选择，键响应随行包名→DLL 变更即失效缓存。
+    pub pack: String,
 }
 
 impl Default for SoundSection {
@@ -703,6 +792,7 @@ impl Default for SoundSection {
         SoundSection {
             enabled: false,
             volume: 50,
+            pack: String::new(),
         }
     }
 }
@@ -786,6 +876,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn trainer_toggle_persists_and_legacy_config_keeps_entry() {
+        let mut cfg: Config = serde_json::from_str("{}").unwrap();
+        assert!(cfg.trainer.enabled);
+        let path =
+            std::env::temp_dir().join(format!("hufu-trainer-config-{}.json", std::process::id()));
+        cfg.trainer.enabled = false;
+        cfg.save(&path).unwrap();
+        assert!(!Config::load(&path).unwrap().trainer.enabled);
+        cfg.trainer.enabled = true;
+        cfg.save(&path).unwrap();
+        assert!(Config::load(&path).unwrap().trainer.enabled);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn default_roundtrip_and_partial_load() {
         let cfg = Config::default();
         assert_eq!(cfg.input.max_code_length, 4);
@@ -833,6 +938,46 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// 【逐候选字号 2026-10】开关/比例默认值 + 往返 + 旧配置缺键取默认。
+    /// 【高亮跟随放大 2026-11-03】hl_font_scale 同口径：默认 false、
+    /// 设为 true 后 JSON 往返保持、老 JSON（无此键）反序列化得 false。
+    #[test]
+    fn per_cand_font_defaults_and_roundtrip() {
+        let cfg = Config::default();
+        assert_eq!(cfg.appearance.per_cand_font, false, "默认关（升级零差异）");
+        assert_eq!(cfg.appearance.hl_font_scale, false, "默认关（升级零差异）");
+        assert_eq!(cfg.appearance.first_font_scale, 1.00);
+        assert_eq!(cfg.appearance.other_font_scale, 0.70);
+
+        let dir = std::env::temp_dir().join(format!("hufu-cfg-pcf-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let p = dir.join("config.json");
+        let mut cfg = Config::default();
+        cfg.appearance.per_cand_font = true;
+        cfg.appearance.hl_font_scale = true;
+        cfg.appearance.first_font_scale = 1.35;
+        cfg.appearance.other_font_scale = 0.85;
+        cfg.save(&p).unwrap();
+        let cfg2 = Config::load(&p).unwrap();
+        assert!(cfg2.appearance.per_cand_font);
+        assert!(cfg2.appearance.hl_font_scale);
+        assert_eq!(cfg2.appearance.first_font_scale, 1.35);
+        assert_eq!(cfg2.appearance.other_font_scale, 0.85);
+        // JSON 往返（不落盘形态）同样保持高亮开关
+        let js = serde_json::to_string(&cfg).unwrap();
+        let cfg_rt: Config = serde_json::from_str(&js).unwrap();
+        assert!(cfg_rt.appearance.hl_font_scale);
+
+        // 旧 config.json（appearance 无这三个键）→ 开关关、比例取默认
+        let legacy = r#"{"appearance": {"skin": "hufu-moyan", "font_size": 17.6}}"#;
+        let cfg3: Config = serde_json::from_str(legacy).unwrap();
+        assert_eq!(cfg3.appearance.per_cand_font, false);
+        assert_eq!(cfg3.appearance.hl_font_scale, false);
+        assert_eq!(cfg3.appearance.first_font_scale, 1.00);
+        assert_eq!(cfg3.appearance.other_font_scale, 0.70);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn save_load_roundtrip() {
         let dir = std::env::temp_dir().join(format!("hufu-cfg-{}", std::process::id()));
@@ -866,7 +1011,10 @@ mod tests {
         let legacy = "{\"keymap\": {\"map\": {\"[\": \"text:？\"}}}\n";
         let cfg3: Config = serde_json::from_str(legacy).unwrap();
         assert_eq!(cfg3.keymap.map["["], "text:？");
-        assert!(cfg3.keymap.map_idle.is_empty(), "旧配置 map_idle 空（回落 map）");
+        assert!(
+            cfg3.keymap.map_idle.is_empty(),
+            "旧配置 map_idle 空（回落 map）"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
