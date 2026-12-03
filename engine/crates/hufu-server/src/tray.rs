@@ -9,6 +9,7 @@
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::Sender;
+use std::time::Duration;
 
 #[link(name = "shell32")]
 extern "system" {
@@ -326,6 +327,7 @@ extern "system" {
     ) -> isize;
     fn DefWindowProcW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize;
     fn RegisterHotKey(hwnd: isize, id: i32, modifiers: u32, vk: u32) -> i32;
+    fn UnregisterHotKey(hwnd: isize, id: i32) -> i32;
     fn RegisterClassW(lpwcx: *const WNDCLASSW) -> u16;
     fn CreatePopupMenu() -> isize;
     fn AppendMenuW(hmenu: isize, uflags: u32, idm: usize, text: *const u16) -> i32;
@@ -340,9 +342,11 @@ extern "system" {
     ) -> i32;
     fn GetCursorPos(lppoint: *mut POINT) -> i32;
     fn SetForegroundWindow(hwnd: isize) -> i32;
+    fn MessageBoxW(hwnd: isize, text: *const u16, caption: *const u16, typ: u32) -> i32;
     fn DestroyMenu(hmenu: isize) -> i32;
     fn PostQuitMessage(exitcode: i32);
     fn PostMessageW(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> i32;
+    fn FindWindowW(lpclassname: *const u16, lpwindowname: *const u16) -> isize;
     fn KillTimer(hwnd: isize, idevent: usize) -> i32;
     fn LoadImageW(hinst: isize, name: *const u16, typ: u32, cx: i32, cy: i32, load: u32) -> isize;
 }
@@ -402,6 +406,8 @@ const WM_HOTKEY: u32 = 0x0312;
 const WM_TIMER: u32 = 0x0113;
 /// 「输入法激活态变化」投递消息（wparam=1 激活 / 0 未激活）
 const WM_APP_IME: u32 = 0x8001;
+const WM_APP_TRAINER_CONFIG: u32 = 0x8004;
+const HOTKEY_ID_TRAINER: i32 = 0x4848;
 /// 激活消失防抖定时器 id（进程切换焦点时旧进程 Deactivate 与新进程
 /// Activate 交错，先 false 后 true——延时确认再隐藏，避免图标闪烁）
 const TIMER_IME_HIDE: usize = 1;
@@ -416,6 +422,113 @@ pub fn tray_hwnd() -> isize {
     TRAY_HWND.load(Ordering::SeqCst)
 }
 
+/// Post only: configuration callers may still hold the engine lock.
+pub fn refresh_trainer_shortcut() {
+    let hwnd = tray_hwnd();
+    if hwnd != 0 {
+        unsafe {
+            let _ = PostMessageW(hwnd, WM_APP_TRAINER_CONFIG, 0, 0);
+        }
+    }
+}
+
+/// trainer 开关缓存。【深挖 P2 2026-11-08】WM_HOTKEY 高频路径不得阻塞等锁
+/// （输入高峰热键卡顿）：try_lock 拿到即刷新缓存，拿不到用上次缓存值。
+/// 缓存经 refresh_trainer_shortcut → WM_APP_TRAINER_CONFIG →
+/// apply_trainer_shortcut → trainer_enabled() 在每次配置变化时刷新。
+static TRAINER_ENABLED_CACHED: AtomicBool = AtomicBool::new(false);
+
+fn trainer_enabled() -> bool {
+    if let Some(shared) = SHARED.get() {
+        if let Ok(host) = shared.try_lock() {
+            let enabled = host.engine.config.trainer.enabled;
+            TRAINER_ENABLED_CACHED.store(enabled, Ordering::SeqCst);
+            return enabled;
+        }
+    }
+    TRAINER_ENABLED_CACHED.load(Ordering::SeqCst)
+}
+
+/// 当前生效热键配置串缓存（菜单文案/try_lock 失败回退用；空串=禁用）。
+static TRAINER_HOTKEY_CACHED: std::sync::Mutex<String> = std::sync::Mutex::new(String::new());
+/// 热键注册失败标志（托盘 tooltip 提示用；当前无托盘常驻图标，
+/// 主要可见通道是日志 eprintln）。
+static TRAINER_HOTKEY_FAILED: AtomicBool = AtomicBool::new(false);
+
+/// "ctrl+alt+g" → "Ctrl+Alt+G"（菜单/设置页显示口径；f5 → F5 同理）。
+fn hotkey_display(s: &str) -> String {
+    s.trim()
+        .split('+')
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .map(|p| {
+            let mut cs = p.chars();
+            match cs.next() {
+                Some(h) => h.to_uppercase().collect::<String>() + cs.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("+")
+}
+
+unsafe fn apply_trainer_shortcut(hwnd: isize) {
+    let _ = UnregisterHotKey(hwnd, HOTKEY_ID_TRAINER);
+    TRAINER_HOTKEY_FAILED.store(false, Ordering::SeqCst);
+    // 配置热键串：这里只在启动/配置变化时走，不在 WM_HOTKEY 高频路径，
+    // 必须阻塞等锁读到**新配置**；此前 try_lock 失败回退缓存旧值，设置页
+    // 改键时正好撞上保存高峰 → 永远重新注册旧的 Ctrl+Alt+G。
+    let (enabled, hotkey) = match SHARED.get() {
+        Some(shared) => {
+            let host = shared.lock().unwrap_or_else(|p| p.into_inner());
+            (host.engine.config.trainer.enabled, host.engine.config.trainer.hotkey.trim().to_string())
+        }
+        None => (
+            TRAINER_ENABLED_CACHED.load(Ordering::SeqCst),
+            TRAINER_HOTKEY_CACHED.lock().unwrap_or_else(|p| p.into_inner()).clone(),
+        ),
+    };
+    TRAINER_ENABLED_CACHED.store(enabled, Ordering::SeqCst);
+    if !enabled {
+        *TRAINER_HOTKEY_CACHED.lock().unwrap_or_else(|p| p.into_inner()) = String::new();
+        return;
+    }
+    *TRAINER_HOTKEY_CACHED.lock().unwrap_or_else(|p| p.into_inner()) = hotkey.clone();
+    match crate::trainer::parse_hotkey(&hotkey) {
+        Some((mods, vk)) => {
+            if RegisterHotKey(hwnd, HOTKEY_ID_TRAINER, mods, vk) == 0 {
+                TRAINER_HOTKEY_FAILED.store(true, Ordering::SeqCst);
+                eprintln!(
+                    "跟打器热键注册失败：{hotkey:?}（可能与其他软件冲突，可在设置页更换）"
+                );
+            }
+        }
+        // 空串=明确禁用热键：正常态，不报失败。
+        None if hotkey.is_empty() => {}
+        None => {
+            TRAINER_HOTKEY_FAILED.store(true, Ordering::SeqCst);
+            eprintln!(
+                "跟打器热键配置非法：{hotkey:?}（格式：ctrl/alt/shift/win 组合 + a-z/0-9/f1-f12，如 ctrl+alt+g）"
+            );
+        }
+    }
+}
+
+/// 跟打器老板键 toggle：窗口已开 → 优雅关闭（WM_CLOSE 走 gale-win 退出
+/// 路径：capture_fields/snapshot/flush_persistence/save_config 落盘后退出）；
+/// 未开 → 走 open_trainer 拉起（含 BUSY 单飞重试与缺件弹窗）。
+fn toggle_trainer(hwnd: isize) {
+    unsafe {
+        let class: Vec<u16> = "HuFuTrainerWindow\0".encode_utf16().collect();
+        let existing = FindWindowW(class.as_ptr(), std::ptr::null());
+        if existing != 0 {
+            let _ = PostMessageW(existing, WM_CLOSE, 0, 0);
+        } else {
+            open_trainer(hwnd);
+        }
+    }
+}
+
 /// DLL 侧 Activate/Deactivate 经管道上报（pipe.rs op "ime" 转发至此）。
 /// 线程安全：Post 到托盘窗口线程处理（Shell_NotifyIcon 必须在创建
 /// 图标的线程上调用）。
@@ -428,6 +541,7 @@ pub fn on_ime_state(active: bool) {
         }
     }
 }
+const WM_CLOSE: u32 = 0x0010;
 const WM_DESTROY: u32 = 0x0002;
 const WM_COMMAND: u32 = 0x0111;
 const WM_LBUTTONDBLCLK: u32 = 0x0203;
@@ -441,6 +555,7 @@ const MF_POPUP: u32 = 0x10;
 const MF_CHECKED: u32 = 0x8;
 
 const IDM_SETTINGS: usize = 1;
+const IDM_TRAINER: usize = 4;
 const IDM_QUIT: usize = 3;
 /// 方案子菜单命令 id 基址：100+序号（上限 40 个方案）
 const IDM_SCHEMA_BASE: i32 = 100;
@@ -456,10 +571,73 @@ static OPEN_SETTINGS: std::sync::OnceLock<Sender<()>> = std::sync::OnceLock::new
 /// OPEN_SETTINGS（Ctrl+Alt+H/托盘——存在则聚焦、不存在才开）分开。
 static FOCUS_SETTINGS: std::sync::OnceLock<Sender<()>> = std::sync::OnceLock::new();
 
-/// 外部（管道 op "settings"：语言栏「中」按钮点击）请求打开设置页
+/// 外部（管道 op "settings"：语言栏「中」按钮点击）请求打开设置页。
+/// 直接在此线程检查已开窗口并拉起新壳，不再依赖主循环的 mpsc 消费线程；
+/// 新壳缺失时才回落到旧的 open 通道（Edge --app）。
 pub fn open_settings() {
+    if unsafe { crate::sys_win::raise_settings_window() } {
+        return;
+    }
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let shell = dir.join("hufu-settings.exe");
+            if shell.is_file() {
+                let url = format!(
+                    "http://127.0.0.1:{}/next?shell=1",
+                    crate::platform::http_port()
+                );
+                let mut c = std::process::Command::new(shell); // zi-ok: shell=ShellExecuteW 回退链首选项路径（非解释器）
+                // 【2026-11-09 根治】同 main.rs：不继承 stdio，防父进程句柄
+                // 失效拖死子进程（codex 拉起的 server 实例实证）。
+                c.stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null());
+                c.arg("--url").arg(url);
+                match c.spawn() {
+                    Ok(_) => return,
+                    Err(_) => {}
+                }
+            }
+        }
+    }
     if let Some(tx) = OPEN_SETTINGS.get() {
         let _ = tx.send(());
+    }
+}
+
+/// Tray and global-hotkey launches have no visible console for error output.
+/// 【非阻塞化·深挖 P2 2026-11-08】无托盘模式（图标从不添加）→ 气泡通知
+/// 不可用，MessageBoxW 仅保留给持久性失败（未安装/已禁用/进程创建失败）。
+/// 「引擎忙」类瞬时错误（try_lock 未拿到）静默重试一次，仍忙则放弃——
+/// 输入高峰按热键不得弹模态框阻塞托盘消息循环（热键/候选窗 reinit 全停）。
+fn open_trainer(hwnd: isize) {
+    let launch = || {
+        SHARED
+            .get()
+            .ok_or_else(|| "输入引擎尚未就绪".to_string())
+            .and_then(|host| crate::trainer::open(host))
+    };
+    let mut result = launch();
+    if matches!(&result, Err(e) if e == crate::trainer::BUSY_MESSAGE) {
+        std::thread::sleep(Duration::from_millis(50));
+        result = launch();
+        if matches!(&result, Err(e) if e == crate::trainer::BUSY_MESSAGE) {
+            eprintln!("{}", crate::trainer::BUSY_MESSAGE);
+            return;
+        }
+    }
+    if let Err(e) = result {
+        eprintln!("{e}");
+        let text: Vec<u16> = format!("无法启动虎符跟打。\n\n{e}\0")
+            .encode_utf16()
+            .collect();
+        let caption: Vec<u16> = "虎符跟打 · 启动失败\0".encode_utf16().collect();
+        // MB_OK | MB_ICONINFORMATION | MB_SETFOREGROUND：无托盘模式下唯一
+        // 可见通道（无图标可挂气泡）；到这里的都是持久性缺件提示（如
+        // 未安装需重下完整包），按告知口径而非错误风暴呈现。
+        unsafe {
+            MessageBoxW(hwnd, text.as_ptr(), caption.as_ptr(), 0x40 | 0x10000);
+        }
     }
 }
 /// 引擎宿主（托盘右键「切换方案」直调，与 HTTP 路由同源逻辑）
@@ -477,6 +655,8 @@ fn schema_snapshot() -> (Vec<String>, String) {
         return (Vec::new(), String::new());
     };
     let dir = hufu_engine::Engine::resolve_data_sub(&host.data_dir, &host.engine.config.schema.dir);
+    let current = host.engine.config.schema.current.clone();
+    drop(host);
     let mut names: Vec<String> = std::fs::read_dir(&dir)
         .map(|rd| {
             rd.flatten()
@@ -488,27 +668,40 @@ fn schema_snapshot() -> (Vec<String>, String) {
         .unwrap_or_default();
     names.sort();
     names.truncate(SCHEMA_MAX);
-    (names, host.engine.config.schema.current.clone())
+    (names, current)
 }
 
 /// 切换方案（与 POST /api/schema 同逻辑：换方案 + 清会话 + 重建整句 + 落盘）。
-/// pipe "set_schema" 在 dispatch 持锁内直做同逻辑（见 pipe.rs），不绕这里。
+/// pipe "set_schema" 在 dispatch 内同款两段式（见 pipe.rs）。
+/// 【流畅度二批 2026-11-07】装载段出锁：原实现持锁同步 switch_schema
+/// （装载 0.05-1s 顶全机按键）。托盘菜单点击到下一次打字通常 >1s，
+/// 装载早已完成，短锁应用零感知。
 fn switch_schema(name: &str) {
     let Some(shared) = SHARED.get() else { return };
+    let target = {
+        let Ok(host) = shared.lock() else { return };
+        crate::SchemaWatchTarget::capture(&host)
+    };
+    let loaded = hufu_engine::Engine::prepare_schema_for(&target.data_dir, &target.config, name);
     let Ok(mut host) = shared.lock() else { return };
-    if host.engine.switch_schema(name).is_ok() {
-        host.session.clear();
-        // 【卡死修复 2026-09-11】后台重建整句（旧 setup_sentence 持锁
-        // 载 546MB 模型秒级卡全机打字）。本线程持锁中——reload 内部
-        // 再 spawn 井线程等锁，无死锁。
-        crate::reload_sentence_bg(true, false);
-        let _ = host.engine.config.save(&host.config_path);
+    if let Ok(schema) = loaded {
+        if matches!(crate::apply_preloaded_schema(&mut host, &target, name, schema), Ok(true)) {
+            // 【卡死修复 2026-09-11】后台重建整句（旧 setup_sentence 持锁
+            // 载 546MB 模型秒级卡全机打字）。本线程持锁中——reload 内部
+            // 再 spawn 井线程等锁，无死锁。
+            crate::reload_sentence_bg(true, false);
+            let _ = host.persist_config();
+        }
     }
 }
 
 extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize) -> isize {
     unsafe {
         match msg {
+            WM_APP_TRAINER_CONFIG => {
+                apply_trainer_shortcut(hwnd);
+                0
+            }
             // 候选窗重建（宿主退出销毁了子窗口时由 pipe 线程请求）
             0x8003 => {
                 crate::candwin::reinit_if_dead();
@@ -517,25 +710,23 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize)
             WM_HOTKEY => {
                 // Ctrl+Alt+H → 设置页（存在则聚焦，不存在才开新窗）
                 if wparam == 0x4846 {
-                    if let Some(tx) = OPEN_SETTINGS.get() {
-                        let _ = tx.send(());
-                    }
+                    open_settings();
                 }
                 // Ctrl+Shift+H → 只聚焦已开的设置窗（不开新窗）
                 if wparam == 0x4847 {
-                    if let Some(tx) = FOCUS_SETTINGS.get() {
-                        let _ = tx.send(());
-                    }
+                    crate::sys_win::raise_settings_window();
+                }
+                if wparam == HOTKEY_ID_TRAINER as usize && trainer_enabled() {
+                    // 【整改10 2026-11-08】老板键语义：开→关（优雅关闭），
+                    // 关→开（原拉起路径）。trainer_enabled() 的 try_lock 缓存
+                    // 保证此高频路径不阻塞等引擎锁。
+                    toggle_trainer(hwnd);
                 }
                 0
             }
             WM_APP => {
                 match (lparam & 0xFFFF) as u32 {
-                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => {
-                        if let Some(tx) = OPEN_SETTINGS.get() {
-                            let _ = tx.send(());
-                        }
-                    }
+                    WM_LBUTTONUP | WM_LBUTTONDBLCLK => open_settings(),
                     WM_RBUTTONUP => {
                         let hmenu = CreatePopupMenu();
                         // 方案子菜单（当前方案打勾，点击即切）
@@ -565,6 +756,29 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize)
                         let s1: Vec<u16> = "打开设置页\u{0}".encode_utf16().collect();
                         let s2: Vec<u16> = "退出 HuFu\u{0}".encode_utf16().collect();
                         AppendMenuW(hmenu, MF_STRING, IDM_SETTINGS, s1.as_ptr());
+                        let enabled = trainer_enabled();
+                        // 【整改10】菜单项改为 toggle 语义文案，并显示当前热键。
+                        let hotkey =
+                            TRAINER_HOTKEY_CACHED.lock().unwrap_or_else(|p| p.into_inner()).clone();
+                        let trainer: Vec<u16> = if enabled {
+                            let label = if hotkey.trim().is_empty() {
+                                "跟打器 开/关（热键未设置）".to_string()
+                            } else {
+                                format!("跟打器 开/关（{}）", hotkey_display(&hotkey))
+                            };
+                            label
+                        } else {
+                            "跟打器已关闭（在设置页启用）".to_string()
+                        }
+                        .encode_utf16()
+                        .chain(std::iter::once(0))
+                        .collect();
+                        AppendMenuW(
+                            hmenu,
+                            MF_STRING | if enabled { 0 } else { 0x1 },
+                            IDM_TRAINER,
+                            trainer.as_ptr(),
+                        );
                         AppendMenuW(hmenu, MF_SEPARATOR, 0, std::ptr::null());
                         AppendMenuW(hmenu, MF_STRING, IDM_QUIT, s2.as_ptr());
                         let mut pt = POINT { x: 0, y: 0 };
@@ -585,9 +799,9 @@ extern "system" fn wnd_proc(hwnd: isize, msg: u32, wparam: usize, lparam: isize)
                         {
                             switch_schema(&submenu_names[(cmd - IDM_SCHEMA_BASE) as usize]);
                         } else if cmd == IDM_SETTINGS as i32 {
-                            if let Some(tx) = OPEN_SETTINGS.get() {
-                                let _ = tx.send(());
-                            }
+                            open_settings();
+                        } else if cmd == IDM_TRAINER as i32 {
+                            open_trainer(hwnd);
                         } else if cmd == IDM_QUIT as i32 {
                             ASK_QUIT.store(true, Ordering::SeqCst);
                             PostQuitMessage(0);
@@ -747,9 +961,9 @@ pub fn spawn(
             0x48, /*'H'*/
         );
         let _ = hk; // 注册失败（被占用）不致命：托盘菜单/设置.bat 仍在
-        // 【设置窗聚焦热键 2026-10-10】Ctrl+Shift+H：已开的设置窗被
-        // 最小化/被盖住时弹到最前（用户规格）。与 Ctrl+Alt+H 分开：
-        // 本键只聚焦不开新窗；注册失败不致命。
+                    // 【设置窗聚焦热键 2026-10-10】Ctrl+Shift+H：已开的设置窗被
+                    // 最小化/被盖住时弹到最前（用户规格）。与 Ctrl+Alt+H 分开：
+                    // 本键只聚焦不开新窗；注册失败不致命。
         const HOTKEY_ID_FOCUS: i32 = 0x4847; // "HG"
         let hk2 = RegisterHotKey(
             hwnd,
@@ -758,9 +972,12 @@ pub fn spawn(
             0x48, /*'H'*/
         );
         let _ = hk2;
-                    // 【无托盘模式】（用户定稿）：不显示任何托盘图标。设置入口=
-                    // Ctrl+Alt+H 全局热键（+ 设置.bat/开始菜单快捷方式）。消息
-                    // 窗口与热键必须保留（WM_HOTKEY 靠窗口接收）。
+        // Failure is harmless when another app owns the shortcut; settings
+        // and the installed executable remain available.
+        apply_trainer_shortcut(hwnd);
+        // 【无托盘模式】（用户定稿）：不显示任何托盘图标。设置入口=
+        // Ctrl+Alt+H 全局热键（+ 设置.bat/开始菜单快捷方式）。消息
+        // 窗口与热键必须保留（WM_HOTKEY 靠窗口接收）。
         let _ = GetCurrentThreadId();
         // 越进程候选窗：在 tray 线程创建（消息循环共用）——沉浸式
         // 宿主（开始菜单搜索）里 DLL 自绘窗被 DWM cloaked，server 代画

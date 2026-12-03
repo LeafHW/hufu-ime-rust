@@ -86,6 +86,7 @@ macOS 版正在开发中（预计 11 月 20 日前后上线），暂无安装包
 | [architecture.md](docs/architecture.md) | 架构设计与数据流 |
 | [build.md](docs/build.md) | 源码构建与系统注册 |
 | [status.md](docs/status.md) | 当前进度与测试基准 |
+| [open-items.md](docs/open-items.md) | 未完事项与待办登记 |
 | [dictionary-formats.md](docs/dictionary-formats.md) | 码表格式规范（含 TCSKNM02 模型布局） |
 | [asset-sources.md](docs/asset-sources.md) | 资源来源、版本与许可 |
 | [research/ime-frontends.md](docs/research/ime-frontends.md) | TSF / IMK 前端研究纪要 |

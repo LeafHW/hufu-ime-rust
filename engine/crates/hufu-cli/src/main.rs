@@ -27,6 +27,11 @@ fn main() {
             args.get(2).expect("用法: code <方案目录> <句子>"),
             args.get(3).expect("用法: code <方案目录> <句子>"),
         ),
+        "codes" => cmd_codes(
+            args.get(2).expect("用法: codes <方案目录> <语料> <输出tsv>"),
+            args.get(3).expect("用法: codes <方案目录> <语料> <输出tsv>"),
+            args.get(4).expect("用法: codes <方案目录> <语料> <输出tsv>"),
+        ),
         "query" => {
             let mut rest: Vec<String> = args[2..].to_vec();
             let mut show_early = false;
@@ -57,18 +62,14 @@ fn main() {
             args.get(3).expect("用法: cbench <方案目录> <cases.tsv> <ngram路径>"),
             args.get(4).expect("用法: cbench <方案目录> <cases.tsv> <ngram路径>"),
         ),
-        // 【真机重排对比 2026-09-05】逐句输出 v2 口径（整句虎规则）码串：
-        // probe 真机 HTTP 逐键模拟用，保证和 tbench 同打法。
-        "codes" => {
-            let dir = args.get(2).expect("用法: codes <方案目录> <语料>");
-            let corpus = args.get(3).expect("用法: codes <方案目录> <语料>");
-            let schema = Schema::load(Path::new(dir)).expect("方案加载失败");
-            let text = std::fs::read_to_string(corpus).expect("语料读取失败");
-            for s in text.lines().filter(|l| !l.trim().is_empty()) {
-                let raw: String = s.chars().map(|c| real_code_of(&schema, c)).collect::<Vec<_>>().concat();
-                println!("{raw}");
-            }
-        }
+        "kbench" => cmd_kbench(
+            args.get(2).expect("用法: kbench <方案目录> <cases.tsv> <ngram路径>"),
+            args.get(3).expect("用法: kbench <方案目录> <cases.tsv> <ngram路径>"),
+            args.get(4).expect("用法: kbench <方案目录> <cases.tsv> <ngram路径>"),
+        ),
+        // 【审计 2026-10-26】旧内联 "codes" 臂（stdout 版）已删——上方
+        // cmd_codes（30 行）先匹配恒胜出，此处原为永不可达死代码（用法
+        // 签名还不一致，两代同堂易误导）。
         _ => {
             println!("hufu-cli 命令：");
             println!("  check   <方案目录>   加载方案并输出统计与样例候选");
@@ -76,6 +77,7 @@ fn main() {
             println!("  repl    <方案目录>   逐字符模拟输入（q 退出，BS 退格，SP 空格）");
             println!("  bench   <方案目录> <语料> [ngram] 整句质量基准（exact 率 + 逐句解码耗时）");
             println!("  code    <方案目录> <句子>   逐字 best_code_of 展示（bench 同款打法）");
+            println!("  codes   <方案目录> <语料> <out.tsv>  逐句导出 tbench 同款码流（喂给外部 IME 基准）");
             println!("  query   [-e] <方案目录> <ngram> <raw...>  解码候选（分数/名次/切分）");
             println!("  cands   <方案目录> <ngram> <raw...>  逐键 session 候选框（真实 UI 所见）");
         }
@@ -514,6 +516,114 @@ fn cmd_cbench(dir: &str, cases_path: &str, ngram: &str) {
     }
 }
 
+/// 【高压非整句分键型基准 2026-11-09】cbench 同款加载（码模式），但把键
+/// 分成四类分别计时：编码键（字母）/ 空格上屏 / 退格 / 数字选重。每句：
+/// ①逐字母重放码流，在中点插一次 Backspace 并重打该键（真实回改路径）；
+/// ②偶数句用空格上屏，奇数句用数字 1 选重上屏；核对 Top-1 文本。
+fn cmd_kbench(dir: &str, cases_path: &str, ngram: &str) {
+    let schema = Schema::load(Path::new(dir)).expect("方案加载失败");
+    let cfg = bench_config();
+    let mut bench_cfg = Config::default();
+    bench_cfg.sentence.early_commit = false;
+    bench_cfg.sentence.empty_code_auto_commit = false;
+    bench_cfg.user.auto_frequency = false;
+    bench_cfg.user.log_adjust = false;
+    let mut engine = Engine::with_schema_dir(Path::new(dir), bench_cfg).expect("引擎初始化失败");
+    if ngram != "-" {
+        let dec = hufu_sentence::SentenceEngine::load(
+            Path::new(ngram),
+            schema.dict.clone(),
+            &schema.supplement,
+            { let mut w = cfg.sentence.weights.clone(); w.digit_codes = schema.dict.digit_coded; w },
+        )
+        .expect("ngram 装载失败");
+        engine.set_sentence_decoder(Some(std::sync::Arc::new(dec)));
+    }
+    let mut classes: [(&str, Vec<f64>); 4] = [("code", vec![]), ("space", vec![]), ("backspace", vec![]), ("digit", vec![])];
+    let mut total = 0usize;
+    let mut top1 = 0usize;
+    let file = std::fs::File::open(cases_path).expect("cases 打开失败");
+    use std::io::BufRead;
+    for line in std::io::BufReader::new(file).lines() {
+        let line = line.unwrap();
+        let line = line.trim_end();
+        if line.trim().is_empty() { continue; }
+        let parts: Vec<&str> = line.split('\t').collect();
+        if parts.len() < 4 { continue; }
+        if parts[0].trim() == "id" { continue; }
+        let code = parts[2].trim();
+        let text = parts[3].trim_end();
+        if code.is_empty() { continue; }
+        total += 1;
+        let mut sess = Session::new(true);
+        let chars: Vec<char> = code.chars().collect();
+        let mid = chars.len() / 2;
+        for (i, ch) in chars.iter().enumerate() {
+            if i == mid && chars.len() > 3 {
+                let t = Instant::now();
+                engine.process_key(&mut sess, KeyInput {
+                    key: hufu_types::KeyCode::Backspace,
+                    ..KeyInput::char_key(' ')
+                });
+                classes[2].1.push(t.elapsed().as_secs_f64() * 1e6);
+                let t = Instant::now();
+                engine.process_key(&mut sess, KeyInput::char_key(*ch));
+                classes[0].1.push(t.elapsed().as_secs_f64() * 1e6);
+            } else {
+                let t = Instant::now();
+                engine.process_key(&mut sess, KeyInput::char_key(*ch));
+                classes[0].1.push(t.elapsed().as_secs_f64() * 1e6);
+            }
+        }
+        let use_space = total % 2 == 0;
+        let t = Instant::now();
+        let out = engine.process_key(&mut sess, KeyInput::char_key(if use_space { ' ' } else { '1' }));
+        classes[if use_space { 1 } else { 3 }].1.push(t.elapsed().as_secs_f64() * 1e6);
+        let got = out.commit.clone()
+            .or_else(|| sess.candidates.first().map(|c| c.text.clone()))
+            .unwrap_or_default();
+        if got == text { top1 += 1; }
+    }
+    println!("条数 {total}  Top1 {top1}/{total} = {:.2}%", top1 as f64 / total.max(1) as f64 * 100.0);
+    for (name, v) in classes {
+        if v.is_empty() { println!("{name}: n=0"); continue; }
+        let mut s = v.clone();
+        s.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let n = s.len();
+        let q = |p: f64| s[(p * (n - 1) as f64) as usize];
+        let avg = s.iter().sum::<f64>() / n as f64;
+        println!("{name}: n={n} p50={:.1}µs p95={:.1}µs p99={:.1}µs max={:.1}µs avg={:.2}µs",
+            q(0.5), q(0.95), q(0.99), s[n-1], avg);
+    }
+}
+
+/// 逐句导出 tbench 同款码流（real_code_of 完全一致，含名次锁），
+/// 供外部输入法基准（如虎娘 TSF 宿主）喂同一条键序列。
+fn cmd_codes(dir: &str, corpus: &str, out: &str) {
+    let schema = Schema::load(Path::new(dir)).expect("方案加载失败");
+    let sents: Vec<String> =
+        std::io::BufReader::new(std::fs::File::open(corpus).expect("语料打开失败"))
+            .lines()
+            .map(|l| l.unwrap().trim().to_string())
+            .filter(|l| !l.is_empty())
+            .collect();
+    let mut w = String::new();
+    let mut wrote = 0usize;
+    for s in &sents {
+        let raw: String = s.chars().map(|c| real_code_of(&schema, c)).collect();
+        if raw.is_empty() {
+            continue;
+        }
+        w.push_str(s);
+        w.push('\t');
+        w.push_str(&raw);
+        w.push('\n');
+        wrote += 1;
+    }
+    std::fs::write(out, w).expect("写出失败");
+    println!("[codes] {wrote} 句 → {out}");
+}
+
 fn cmd_tbench(dir: &str, corpus: &str, ngram: &str, lat_out: Option<String>) {
     let schema = Schema::load(Path::new(dir)).expect("方案加载失败");
     let cfg = bench_config();
@@ -620,7 +730,11 @@ fn cmd_tbench(dir: &str, corpus: &str, ngram: &str, lat_out: Option<String>) {
     if no_lock_scan {
         println!("[NOLOCK 无锁扫描] 只测引擎真实候选序（schema.candidates）第一名==本字的码（整句模式覆盖生僻下沉路径）");
     }
+    let gv_log = std::env::var("HUFU_GUARD_LOG").map(|v| v == "1").unwrap_or(false);
     for s in &sents {
+        if gv_log {
+            eprintln!("[SENT] {}", s);
+        }
         let raw: String = s.chars().map(|c| real_code_of(&schema, c)).collect::<Vec<_>>().concat();
         if raw.is_empty() {
             continue;

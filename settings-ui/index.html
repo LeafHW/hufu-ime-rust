@@ -89,6 +89,13 @@ footer {
 }
 footer .msg { flex: 1; font-size: 13px; color: var(--fg2); }
 footer .msg.ok { color: var(--ok); } footer .msg.err { color: var(--err); }
+/* ── 二级页弹层（同步管理/回收站 2026-10-30）── */
+.sy-dlg { display: none; position: fixed; inset: 0; z-index: 80; background: rgba(0,0,0,.38);
+  align-items: center; justify-content: center; padding: 24px; }
+.sy-dlg.open { display: flex; }
+.sy-dlg-card { background: var(--bg2); border: 1px solid var(--line); border-radius: 12px;
+  max-width: 680px; width: 100%; max-height: 82vh; overflow-y: auto; padding: 18px 22px;
+  box-shadow: 0 18px 60px rgba(0,0,0,.5); }
 /* ── 试用台 ── */
 .trial {
   background: linear-gradient(120deg, #2b3a55 0%, #4a3350 30%, #6b4226 55%, #2d5545 80%, #3a2d55 100%);
@@ -234,6 +241,7 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
   <a data-tab="skin">皮肤</a>
   <a data-tab="overlay">候选挂件</a>
   <a data-tab="data">导入导出</a>
+  <a data-tab="sync">云同步</a>
   <a data-tab="about">关于</a>
   <div class="spacer"></div>
   <!-- 【深浅色主题 2026-10-11】导航栏底部：切换按钮（记住选择）+
@@ -340,9 +348,10 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
       <div class="field"><label>翻页键</label><input type="text" data-path="candidates.paging_keys" style="width:90px"></div>
       <div class="field"><label>次选键</label><input type="text" maxlength="1" id="c-2nd" style="width:60px"></div>
       <div class="field"><label>三选键</label><input type="text" maxlength="1" id="c-3rd" style="width:60px"></div>
-      <div class="checkline"><input type="checkbox" id="c-cmt"><label for="c-cmt">显示拼音注释<span class="sub">（整句状态不可用）</span></label></div>
-      <div class="checkline"><input type="checkbox" id="c-ucmt"><label for="c-ucmt">显示 unicode 注释<span class="sub">（整句状态不可用）</span></label></div>
-      <div class="checkline"><input type="checkbox" id="c-split"><label for="c-split">显示拆分<span class="sub">（整句状态不可用）</span></label></div>
+      <div class="checkline"><input type="checkbox" id="c-cmt"><label for="c-cmt" title="整句方案下暂不生效（开关保留，切回码表方案即恢复）">显示拼音注释<span class="sub">（整句方案下暂不生效；开关保留）</span></label></div>
+      <div class="checkline"><input type="checkbox" id="c-ucmt"><label for="c-ucmt" title="整句方案下暂不生效（开关保留，切回码表方案即恢复）">显示 unicode 注释<span class="sub">（整句方案下暂不生效；开关保留）</span></label></div>
+      <div class="checkline"><input type="checkbox" id="c-split"><label for="c-split" title="整句方案下暂不生效（开关保留，切回码表方案即恢复）">显示拆分<span class="sub">（整句方案下暂不生效；开关保留）</span></label></div>
+      <div class="checkline"><input type="checkbox" id="c-dhl"><label for="c-dhl" title="同编码且 ≥3 字的候选互标差异字（如 jfus 三个候选分别标出 你/不要/怎么），一眼挑出想要的词；整句方案下暂不生效（开关保留）">同码异字高亮<span class="sub">（同码候选互标差异字；默认关；整句下暂不生效）</span></label></div>
       <div class="field"><label>候选延时（毫秒）</label><input type="number" data-path="candidates.delay_show_ms" min="0" max="2000"></div>
     </div>
     <div class="row">
@@ -379,11 +388,13 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
     <h3>音效</h3>
     <div class="row">
       <div class="checkline"><input type="checkbox" id="snd-en"><label for="snd-en">启用按键音</label></div>
+      <div class="field"><label>音效包</label>
+        <select id="snd-pack"></select></div>
       <div class="field"><label>音量 <span id="snd-vol-v"></span></label>
         <input type="range" id="snd-vol" min="0" max="100" style="width:180px"></div>
       <button id="snd-test">▶ 试听</button>
     </div>
-    <div class="sub">编码 / 选词 / 上屏 / 翻页 四类提示音（数据\音效\ 下可替换 wav：key.wav、select.wav、commit.wav、page.wav）。</div>
+    <div class="sub">编码 / 选词 / 上屏 / 翻页 四类提示音。音效包在 数据\音效\<包名>\ 下整组替换（内含 key.wav、select.wav、commit.wav、page.wav 四件）；不选包=用 数据\音效\ 根目录四件（自定义）。换包即时生效。</div>
 
     <h3>繁简与 Emoji</h3>
     <div class="row">
@@ -412,7 +423,7 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
     <div id="s-model-guide" style="display:none;border:1px solid var(--bd);border-radius:8px;background:var(--bg3);padding:14px 16px;margin-bottom:12px;font-size:13.5px;line-height:1.9">
       <b style="font-size:14.5px">当前安装未携带整句模型（轻量安装）</b><br>
       现在各方案（含当前默认的码表方案）可以正常打字；要启用整句组句，请按下面步骤补装模型：<br>
-      1. 到 <a href="https://github.com/LeafHW/hufu-ime-rust/releases/tag/%E6%A8%A1%E5%9E%8B" target="_blank" style="color:var(--acc)">GitHub 模型发布页</a> 下载 <b>模型.7z</b>；<br>
+      1. 到 <a href="https://www.modelscope.cn/models/leafyin/hufu-ime/resolve/master/%E6%A8%A1%E5%9E%8B.rar?view=false" target="_blank" style="color:var(--acc)">ModelScope 模型下载页</a>（国内直连、免登录）下载 <b>模型.rar</b>（约 525 MB）；<br>
       2. 解压后把「<b>模型</b>」文件夹<b>整个</b>复制到本输入法安装目录（与「安装.bat」同级——注意是整个文件夹，不是单个文件）；<br>
       3. 在「方案」页切换到 <b>虎整句</b> 方案即可整句输入（<b>模型随切换自动加载，无需重启</b>；Ctrl+M 可在两个方案间切换，Ctrl+Alt+H 打开本设置页）。
       <pre style="margin:10px 0 0;padding:12px 14px;border-radius:6px;background:var(--bg2);font-family:Consolas,monospace;font-size:12px;line-height:1.7;overflow-x:auto">HuFu虎符输入法-v1.6.6\            ← 安装目录（本输入法解压处）
@@ -420,7 +431,7 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
 ├─ 码表\ …                        各输入方案
 └─ 模型\                           ← 解压出来的「模型」文件夹放这里（与安装.bat 同级）
    ├─ sentence-fivegram-mobile.bin 整句组句模型·五阶（必需）
-   └─ sentence-qwen-q8.gguf        神经重排模型（可选）</pre>
+   └─ sentence-qwen-q4_0.gguf      神经重排模型（可选）</pre>
     </div>
     <div style="color:#ff5f57;font-weight:600;font-size:14px;padding:8px 12px;border:1px solid #ff5f5740;border-radius:8px;background:#ff5f5714;margin-bottom:12px">
       ⚠ 以下参数已按当前输入法调校到最佳状态，不建议自行调整。误调后可点「恢复初始值」一键还原。
@@ -511,6 +522,12 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
       <div class="checkline"><input type="checkbox" id="g-animfl"><label for="g-animfl" title="数字选重上屏后的确认暂留：高亮滑向选中项并停留约 0.15 秒再收窗；关闭=选重上屏立即收窗，其余动效不受影响（需先开「候选窗动效」）">选重暂留</label></div>
       <div class="field"><label>动效速度 <span class="val" id="g-animsp-v"></span></label><input type="range" id="g-animsp" min="0" max="200" step="5" title="整体速度倍率：100%=默认速度；0%=瞬跳、调大更慢（作用于所有动效时长）"></div>
       <!-- 【特效退役 2026-09-22】上屏特效下拉+落印字号控件移除 -->
+    </div>
+    <h3>候选字号</h3>
+    <div class="row">
+      <div class="checkline"><input type="checkbox" id="g-pcf"><label for="g-pcf" title="开：第 1 候选按其比例放大、其余候选按其比例缩小（仿虎娘新版权候选样式）；关：全页同一字号（默认）。比例是「× 当前皮肤字号」的倍数，编码行/序号/加词框不受影响。">首选放大 / 其余缩小</label></div>
+      <div class="field"><label>首选 <span class="val" id="g-pcf1-v"></span></label><input type="range" id="g-pcf1" min="50" max="200" step="5" title="首选候选字号 = 皮肤字号 × 本比例（50%~200%，5% 步进；默认 100%=首选保持原字号）。需先勾选左侧开关"></div>
+      <div class="field"><label>其余 <span class="val" id="g-pcf2-v"></span></label><input type="range" id="g-pcf2" min="50" max="100" step="5" title="第 2 个及之后的候选字号 = 皮肤字号 × 本比例（50%~100%，5% 步进；默认 70%）。需先勾选左侧开关"></div>
     </div>
     <div class="skin-grid" id="skin-json-grid">
       <div class="skin-preview-wrap">
@@ -662,7 +679,7 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
       <label class="checkline" style="gap:12px">
         <input type="file" id="ov-file" accept="image/*" style="display:none">
         <button id="ov-pick">选择图片…</button>
-        <button id="ov-clear-img" class="danger" title="移除当前挂件图片（清空贴图数据；启用开关与贴法参数保留）">删除图片</button>
+        <button id="ov-clear-img" class="danger" title="移除当前挂件图片（清空贴图数据；启用开关与贴法参数保留；其他皮肤中同一张图的副本一并扫除）">删除图片</button>
       </label>
       <span class="sub" id="ov-fileinfo" style="align-self:center">未选图</span>
       <span id="ov-anim-badge">🎞 动图</span>
@@ -730,7 +747,7 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
   <!-- ════ 导入导出 ════ -->
   <section id="tab-data">
     <h2>导入导出<span class="en">Data</span></h2>
-    <div class="sub">一个 JSON 带走<b>全部设置</b>：配置项、皮肤（含你调过/自定义的）、自定义按键（键位映射、Shift+符号/字母）全部在内。升版本 / 换机器时导入即还原；新版本新增的设置项自动按默认值补齐，导不进的老物件自动忽略。</div>
+    <div class="sub">一个 JSON 带走<b>全部设置</b>：配置项、皮肤（含你调过/自定义的）、自定义按键（键位映射、Shift+符号/字母）全部在内。升版本 / 换机器时导入即还原；新版本新增的设置项自动按默认值补齐，导不进的老物件自动忽略。<b>不包含</b>：整句模型参数（导入永不改动本机模型参数，保证新算法升级生效）与云同步账号/密码（只存本机 数据\同步.json，绝不进导出文件）。</div>
     <div class="row">
       <button id="exp-dl" class="primary">导出 config.json</button>
       <input type="file" id="imp-file" accept=".json" style="display:none">
@@ -740,6 +757,86 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
   </section>
 
   <!-- ════ 关于 2026-10-16 用户需求：版本号/GitHub/本机信息/致谢 ════ -->
+  <!-- ════ 云同步 ════ -->
+  <section id="tab-sync">
+    <h2>云同步<span class="en">Sync · WebDAV</span></h2>
+    <div class="sub">通过 WebDAV 网盘（坚果云等）在多台电脑间同步：勾选方案的<b>整个方案文件夹</b>（主码表、用户调整、快符、拆分表等全部文件）+ 配置设置（候选、按键、当前方案、皮肤选择等）+ <b>自带皮肤的调参</b>（颜色/横竖排/圆角等，改哪款传哪款）。新电脑登录后勾选方案即自动整套下载。<b>不同步</b>：整句模型设置（每机模型独立）、候选字体名、开机自启、本机导出快捷键；.ssf 皮肤文件与其调参也不上传（对机没装该皮肤文件时自动用默认皮，把 .ssf 拷过去装上即恢复）。数据只经你自己的网盘（虎符官方不设服务器）。</div>
+    <div class="row" style="align-items:center;margin-top:2px">
+      <span class="sub">没有账号？<a href="https://www.jianguoyun.com/" target="_blank" rel="noreferrer">坚果云官网注册</a> ｜ <a href="https://www.jianguoyun.com/s/downloads" target="_blank" rel="noreferrer">客户端下载地址</a><span title="同步功能不依赖客户端，网页注册即可">(同步无需客户端)</span> ｜</span>
+      <button onclick="window.open('/api/sync/tutorial','_blank')" title="打开同步图文教程（安装目录 数据\\ 下的 同步教程.png，找不到则读桌面）">📖 图文教程</button>
+    </div>
+    <div class="row">
+      <div class="field"><label>服务器地址</label><input type="text" id="sy-url" placeholder="https://dav.jianguoyun.com/dav/" style="width:330px"></div>
+      <div class="field"><label>账号</label><input type="text" id="sy-user" placeholder="坚果云注册邮箱" style="width:220px"></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>应用密码<span class="sub">（WebDAV 应用密码，非登录密码；坚果云：网页版 → 账户信息 → 安全选项 → 添加应用密码）</span></label><input type="password" id="sy-pass" autocomplete="new-password" style="width:330px"></div>
+      <div class="field"><label>设备名<span class="sub">（留空自动生成；用于区分同步来源）</span></label><input type="text" id="sy-device" placeholder="如 台式机-书房" style="width:220px"></div>
+    </div>
+    <div class="row" style="align-items:center">
+      <button id="sy-save" class="primary">保存</button>
+      <button id="sy-test" title="自动保存当前表单并测试连接">测试连接</button>
+      <button id="sy-now">立即同步</button>
+      <span class="sub" id="sy-status">加载中…</span>
+    </div>
+    <div id="sy-progress" style="display:none;margin-top:8px">
+      <div class="sub" id="sy-prog-text" style="margin-bottom:3px">同步中…</div>
+      <div style="height:10px;border-radius:5px;background:var(--bd);overflow:hidden">
+        <div id="sy-prog-bar" style="height:100%;width:0%;background:var(--acc,#4a9);transition:width .4s"></div>
+      </div>
+    </div>
+    <div class="sub" style="margin-top:6px">同步规则：开机约 20 秒首次同步，此后<b>每 2 分钟</b>一轮、改文件后约 8 秒自动触发。仲裁一律按<b>文件修改时间</b>——最后改的赢：云端新就覆盖本地，本机新就上传。只传有改动的文件；在文件夹里换了码表（删旧换新）也会照实同步到其他电脑（删旧前自动进回收站）。首次同步整个文件夹，之后增量。数据只经 WebDAV 你自己的网盘，虎符官方不设服务器。</div>
+
+    <h3 style="margin-top:18px">同步哪些方案<span class="en">Schemes</span></h3>
+    <div class="sub">勾选的方案文件夹整体参与同步（本地 ⇄ 云端）。带 <b>☁</b> 标记=云端已有此方案（本机没装时勾选即整套下载到本地）。</div>
+    <div id="sy-schemes" class="row" style="flex-wrap:wrap;gap:8px;margin-top:6px"><span class="sub">加载中…</span></div>
+    <div class="row" style="margin-top:6px">
+      <button id="sy-sel-save">保存勾选并同步</button>
+      <span class="sub">勾选变化立即生效：新勾=整套上/下载，取消=该方案退出同步（云端与本地都保留不动）。</span>
+    </div>
+
+    <div class="row" style="margin-top:18px;gap:10px;flex-wrap:wrap">
+      <button id="sy-open-mgmt" class="primary" style="padding:10px 22px">🗂 同步管理<span class="en">Manage</span></button>
+      <button id="sy-open-trash" style="padding:10px 22px">🗑 回收站<span class="en">Trash</span></button>
+      <span class="sub">管理：设备/云端文件清单/删除云端/停止同步；回收站：还原被覆盖或删除的旧文件。</span>
+    </div>
+  </section>
+
+  <!-- 【二级页 2026-10-30】同步管理 / 回收站：弹层式二级页（遮罩+卡片，
+       Esc/点遮罩关闭），主页面只留入口按钮 -->
+  <div class="sy-dlg" id="sy-dlg-mgmt">
+    <div class="sy-dlg-card">
+      <div class="row" style="align-items:center">
+        <h3 style="margin:0">同步管理<span class="en">Manage</span></h3>
+        <span style="flex:1"></span>
+        <button class="sy-dlg-close">✕ 关闭</button>
+      </div>
+      <div class="sub" id="sy-mgmt-summary">加载中…</div>
+      <div id="sy-devices" class="row" style="flex-wrap:wrap;gap:8px;margin-top:4px"></div>
+      <div id="sy-cloud" style="margin-top:8px"></div>
+      <div class="row" style="align-items:center;margin-top:10px;flex-wrap:wrap;gap:8px">
+        <button id="sy-stop" class="danger" title="暂停自动同步（凭据与云端数据都保留，随时恢复）">⏸ 停止同步</button>
+        <button id="sy-resume" style="display:none" class="primary">▶ 恢复同步</button>
+        <button id="sy-logout" class="danger" title="清空本机保存的账号密码并停用同步（云端数据保留，本地文件不动）">退出帐户</button>
+        <button id="sy-delcloud" class="danger" title="删除云端全部同步数据（本机文件一律不动；删除后同步自动停止）">删除云端同步数据</button>
+        <span class="sub">危险操作有确认弹窗。删除云端/退出帐户都不会动本机已同步到本地的文件。</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="sy-dlg" id="sy-dlg-trash">
+    <div class="sy-dlg-card">
+      <div class="row" style="align-items:center">
+        <h3 style="margin:0">回收站<span class="en">Trash</span></h3>
+        <span style="flex:1"></span>
+        <button id="sy-trash-clear">清空回收站</button>
+        <button class="sy-dlg-close">✕ 关闭</button>
+      </div>
+      <div class="sub">被同步覆盖或删除的旧文件会先挪进来（每方案保留 20 份、30 天内可还原）。还原的文件视为本机最新修改，随下轮同步上传到其他电脑。</div>
+      <div id="sy-trash" style="margin-top:6px"><span class="sub">加载中…</span></div>
+    </div>
+  </div>
+
   <section id="tab-about">
     <h2>关于<span class="en">About</span></h2>
     <div class="row" style="align-items:baseline;gap:16px;flex-wrap:wrap">
@@ -764,11 +861,29 @@ textarea.wide { width: 100%; min-height: 130px; font-family: Consolas, monospace
       虎爪输入法 TigerClaw（<a href="https://github.com/lvyww/tigerclaw" target="_blank" rel="noreferrer" style="color:var(--acc)">github.com/lvyww/tigerclaw</a>，GPL-3.0）；<br>
       默认候选字体：霞鹜文楷 LXGW WenKai。
     </div>
+    <!-- 【打赏码 2026-10-26 用户需求】关于页放打赏码（server 内嵌
+         /donate.png，settings-ui\donate.png 编进 hufu-server.exe）。 -->
+    <h3>打赏支持</h3>
+    <div class="row" style="justify-content:center">
+      <figure style="margin:0;text-align:center">
+        <img src="/donate.png" alt="打赏码" width="180" height="180"
+             style="border-radius:10px;border:1px solid rgba(128,128,128,.3)">
+        <figcaption class="sub">扫码打赏，支持虎符继续开发</figcaption>
+      </figure>
+    </div>
   </section>
 </main>
 
 <footer>
   <span class="msg" id="foot-msg"></span>
+  <!-- 【全局同步进度 2026-10-30 用户需求】缩放不同导致页内进度条滚出视口
+       时，footer 常驻迷你条兜底；完成态显示「同步完毕」文字与计数 -->
+  <span id="foot-sync" style="display:none;align-items:center;gap:8px;min-width:0">
+    <span style="width:110px;height:8px;border-radius:4px;background:var(--bd);overflow:hidden;flex:none">
+      <span id="foot-sync-bar" style="display:block;height:100%;width:0%;background:var(--acc,#4a9);transition:width .4s"></span>
+    </span>
+    <span id="foot-sync-text" class="hint" style="white-space:nowrap;overflow:hidden;text-overflow:ellipsis"></span>
+  </span>
   <span class="hint" id="foot-schema"></span>
   <button id="btn-reload">放弃更改</button>
   <button id="btn-save" class="primary">保存并应用</button>
@@ -858,6 +973,7 @@ function bindInputs() {
   // show_index）——输入页不再重复（单一真源）
   B("#c-cmt", "candidates.show_pinyin_comment"); B("#c-ucmt", "candidates.show_unicode_comment");
   B("#c-split", "candidates.show_split");
+  B("#c-dhl", "candidates.diff_hl");
   B("#p-full", "punct.full_shape"); B("#p-pair", "punct.pair_brackets");
   B("#s-en", "sentence.enabled"); B("#s-auto", "sentence.auto_enable"); B("#s-early", "sentence.early_commit");
   B("#s-empty", "sentence.empty_code_auto_commit"); B("#s-rr", "sentence.rerank.enabled");
@@ -876,7 +992,29 @@ function bindInputs() {
   $("#snd-vol").value = CFG.sound?.volume ?? 50;
   $("#snd-vol-v").textContent = (CFG.sound?.volume ?? 50) + "%";
   $("#snd-vol").oninput = e => { CFG.sound = CFG.sound || { enabled: false, volume: 50 }; CFG.sound.volume = +e.target.value; $("#snd-vol-v").textContent = e.target.value + "%"; autoSave(e.target); };
-  $("#snd-test").onclick = () => new Audio("/api/sound?tag=key").play().catch(() => msg("试听失败", "err"));
+  // 【音效包 2026-10-30】下拉数据源 /api/sound_packs；选中即写 CFG+保存
+  //（server 键响应随行包名→DLL 下一键换包生效）；试听带 pack 参数可
+  // 预听未保存的选择。
+  (async () => {
+    const sel = $("#snd-pack");
+    try {
+      const r = await fetch("/api/sound_packs");
+      const j = await r.json();
+      sel.innerHTML = "";
+      const optRoot = document.createElement("option");
+      optRoot.value = ""; optRoot.textContent = "根目录（自定义四件）";
+      sel.appendChild(optRoot);
+      for (const p of (j.packs || [])) {
+        const o = document.createElement("option");
+        o.value = p; o.textContent = p;
+        sel.appendChild(o);
+      }
+      sel.value = CFG.sound?.pack || "";
+      if (sel.value !== (CFG.sound?.pack || "")) sel.value = "";
+    } catch { /* 列表拉取失败：仅保留根目录项 */ }
+  })();
+  $("#snd-pack").onchange = e => { CFG.sound = CFG.sound || { enabled: false, volume: 50 }; CFG.sound.pack = e.target.value; autoSave(e.target); };
+  $("#snd-test").onclick = () => new Audio("/api/sound?tag=key&pack=" + encodeURIComponent($("#snd-pack").value || "")).play().catch(() => msg("试听失败", "err"));
   // 【自定义按键·图形化编辑 2026-11】全键盘两态映射编辑窗口
   const kmBtn = $("#km-open");
   if (kmBtn) kmBtn.onclick = openKeymapEditor;
@@ -1246,6 +1384,8 @@ const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": 
 const clampNum = (v, lo, hi) => { const n = parseFloat(v); return Number.isFinite(n) ? Math.min(hi, Math.max(lo, n)) : lo; };
 const NUM_CLAMPS = {
   config: { "input.max_code_length": [1, 10], "candidates.page_size": [1, 10], "candidates.delay_show_ms": [0, 2000], "sound.volume": [0, 100], "appearance.anim_speed": [0, 2],
+    /* 【逐候选字号 2026-10】比例钳制与服务端 clamp 同源（首选 0.50~2.00 / 其余 0.50~1.00） */
+    "appearance.first_font_scale": [0.5, 2.0], "appearance.other_font_scale": [0.5, 1.0],
     /* 【八十一修】整句行为参数保存钳制（与 number 框 min/max 同源） */
     "sentence.early_need": [1, 8], "sentence.rerank.top_k": [2, 10], "sentence.rerank.debounce_ms": [50, 2000] },
   layout: {
@@ -1276,6 +1416,9 @@ function sanitizeSkin(s) {
   }
 }
 const saveConfig = () => { sanitizeConfig(CFG); return api("POST", "/api/config", CFG); };
+/* 【保存进行中标志 2026-10-31】POST 在飞时设置页不自动刷新（见
+   refreshCfgFromServer），防拉回旧值把刚勾的开关显示打回。 */
+let saveCfgInFlight = false;
 const saveSkin = () => { sanitizeSkin(SKIN); return api("POST", "/api/skin", SKIN); };
 
 /* ── 【八十六修·全页实时生效】「保存并应用」按钮只保留在整句模型页
@@ -1286,7 +1429,9 @@ let _cfgSaveTimer = null;
 const saveConfigDebounced = () => {
   if (_cfgSaveTimer) clearTimeout(_cfgSaveTimer);
   _cfgSaveTimer = setTimeout(async () => {
+    _cfgSaveTimer = null; saveCfgInFlight = true;
     try { await saveConfig(); msg("已自动保存并应用 ✓", "ok"); } catch (e) { msg("自动保存失败：" + e.message, "err"); }
+    saveCfgInFlight = false;
   }, 400);
 };
 const autoSave = el => {
@@ -1526,6 +1671,40 @@ function bindSkin() {
     };
     sp.onchange = saveConfig;
     syncAnim();
+  }
+  // 【逐候选字号 2026-10】皮肤页控件，真源=全局配置
+  // appearance.per_cand_font / first_font_scale / other_font_scale——
+  // DLL 经 skin op 注入 layout 读取（跨矢量/SSF 皮肤、横竖排通吃）。
+  {
+    const pc = $("#g-pcf"), s1 = $("#g-pcf1"), s2 = $("#g-pcf2");
+    const pct = v => Math.round(v * 100) + "%";
+    const syncPcf = () => {
+      pc.checked = CFG.appearance?.per_cand_font === true;
+      s1.value = Math.round((CFG.appearance?.first_font_scale ?? 1.0) * 100);
+      s2.value = Math.round((CFG.appearance?.other_font_scale ?? 0.7) * 100);
+      s1.disabled = s2.disabled = !pc.checked;
+      $("#g-pcf1-v").textContent = pct(s1.value / 100);
+      $("#g-pcf2-v").textContent = pct(s2.value / 100);
+    };
+    pc.oninput = () => {
+      CFG.appearance = CFG.appearance || {};
+      CFG.appearance.per_cand_font = pc.checked;
+      syncPcf();
+    };
+    pc.onchange = saveConfig;
+    s1.oninput = () => {
+      CFG.appearance = CFG.appearance || {};
+      CFG.appearance.first_font_scale = s1.value / 100;
+      $("#g-pcf1-v").textContent = pct(s1.value / 100);
+    };
+    s1.onchange = saveConfig;
+    s2.oninput = () => {
+      CFG.appearance = CFG.appearance || {};
+      CFG.appearance.other_font_scale = s2.value / 100;
+      $("#g-pcf2-v").textContent = pct(s2.value / 100);
+    };
+    s2.onchange = saveConfig;
+    syncPcf();
   }
   // 【特效退役 2026-09-22】上屏特效下拉+落印字号控件整体退役
   // （commit_fx / stamp_font_scale 链路全删）——JS 块删除，HTML 行见下。
@@ -2785,8 +2964,9 @@ $("#ov-pick").onclick = () => $("#ov-file").click();
 /* 【删除挂件图 2026-10-16】显式清图入口（此前注释写明「清图只能走
    显式路径（目前无此入口）」——用户要的按钮）。清 OV 图状态+皮肤
    overlay 的 image/proc；启用开关与贴法参数保留（换图即恢复）。 */
-$("#ov-clear-img").onclick = () => {
-  if (!confirm("删除当前挂件图片？（贴图数据将被清空；启用开关与贴法参数保留，重新选图即恢复）")) return;
+$("#ov-clear-img").onclick = async () => {
+  if (!confirm("删除当前挂件图片？（贴图数据将被清空；启用开关与贴法参数保留，重新选图即恢复。其他皮肤里同一张图的副本也会一并扫除）")) return;
+  const oldUrl = OV.dataUrl; // 清图前留底：跨皮肤清扫按原图内容匹配
   OV.img = null; OV.anim = null; OV.dataUrl = ""; OV.crop = null; OV.key = null;
   const cfg = ovEnsureCfg();
   cfg.image = null; cfg.proc = null;
@@ -2795,8 +2975,19 @@ $("#ov-clear-img").onclick = () => {
   const wk = $("#ov-work");
   if (wk) wk.width = wk.width; // 清处理台画布
   $("#ov-imgwrap").style.display = "none";
-  ovSave();
+  try { await ovSave(); } catch (e) { msg("皮肤保存失败：" + e.message, "err"); }
   msg("挂件图片已删除（重新「选择图片…」可再挂）", "ok");
+  /* 【挂件图跨皮肤清扫 2026-10-18】同一张图常存进多张皮肤（即存管线
+     只写当前皮，各一份 base64），只删当前皮 → 导出/盘上仍带残图
+     （现场 640KB×3 皮 →「已删仍 600KB 导出」）。先存当前皮再按原图
+     内容扫全部皮肤（矢量+SSF overrides），命中的副本就地清除并点名。 */
+  if (oldUrl && oldUrl.length >= 1024) {
+    try {
+      const r = await api("POST", "/api/skin/overlay-purge", { image: oldUrl });
+      const names = [...(r.vector || []), ...(r.ssf || [])].map(x => x.name || x.skin);
+      if (names.length) msg(`已同步扫除其他皮肤中的同一张图（${names.length} 处）：${names.join("、")}`, "ok");
+    } catch (_) { /* 清扫失败不拦删除主流程 */ }
+  }
 };
 /* 【超大静态图自动降采样 2026-11】烤成品退役（c312fdc）后皮肤存原图
    data-URL，>11M 字符（≈8.25MB 文件）被 ovPersist 拒收——但预览正常
@@ -3284,10 +3475,38 @@ $("#open-personal").onclick = async () => {
   if (cp) cp.onclick = () => (navigator.clipboard ? navigator.clipboard.writeText(GH) : Promise.reject())
     .then(() => msg("仓库地址已复制", "ok"), () => msg("复制失败——手动选中文本复制", "err"));
 }
-/* 窗口重新聚焦时同步配置快照（托盘切方案后本页不回写旧方案） */
-document.addEventListener("visibilitychange", () => {
-  if (!document.hidden) api("GET", "/api/config").then(c => { CFG = c; }).catch(() => {});
-});
+/* 【同步自动刷新 2026-10-31】云同步/托盘改配置后，设置页显示自动跟上：
+   ①切回本页立即拉取重绑；②页面可见期间每 5s 轮询，内容有变化才重绑；
+   ③三重防打扰：页面隐藏 / 3 秒内有交互 / 保存防抖或 POST 在飞 → 跳过。
+   重绑=bindInputs 重跑（B() 会按最新 CFG 重置勾选/下拉）+ 数字文本框
+   反填 + 页脚方案名刷新。这同时关掉旧实现的一个洗值窗：过去只更新
+   CFG 变量不刷控件显示，用户随后动任意开关会全量回写 UI 旧值，把
+   云端刚同步来的配置洗回旧状态。 */
+let cfgLastInteract = 0;
+["input", "change"].forEach(ev => document.addEventListener(ev, () => { cfgLastInteract = Date.now(); }, true));
+let cfgRefreshing = false;
+async function refreshCfgFromServer() {
+  if (document.hidden || cfgRefreshing || _cfgSaveTimer || saveCfgInFlight) return;
+  if (Date.now() - cfgLastInteract < 3000) return;
+  cfgRefreshing = true;
+  try {
+    const c = await api("GET", "/api/config");
+    if (JSON.stringify(c) !== JSON.stringify(CFG)) {
+      CFG = c;
+      bindInputs();
+      $$("[data-path]").forEach(el => {
+        const v = getP(CFG, el.dataset.path);
+        if (v !== undefined && el.value != v) el.value = v;
+      });
+      refreshInfo();
+    } else {
+      CFG = c;
+    }
+  } catch (_) {}
+  cfgRefreshing = false;
+}
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshCfgFromServer(); });
+setInterval(refreshCfgFromServer, 5000);
 
 $("#btn-save").onclick = async () => {
   try {
@@ -3838,6 +4057,268 @@ async function applyPlatform() {
     row.appendChild(hint);
   }
 }
+/* ── 云同步（WebDAV，独立于 config.json 的数据面）── */
+async function loadSync() {
+  try {
+    const st = await api("GET", "/api/sync/status");
+    $("#sy-url").value = st.url || "https://dav.jianguoyun.com/dav/"; $("#sy-user").value = st.user || ""; $("#sy-device").value = st.device || "";
+    $("#sy-pass").value = "";
+    $("#sy-pass").placeholder = st.configured ? "（已保存；留空=不修改）" : "";
+    $("#sy-status").textContent = st.enabled
+      ? `${st.phase === "syncing" ? "⟳ 同步中…" : "空闲"} ｜ 上次同步：${st.last_sync ? new Date(st.last_sync * 1000).toLocaleString() : "从未"}${st.last_error ? " ｜ 上次错误：" + st.last_error : ""}`
+      : (st.stopped ? "⏸ 同步已停止（云端与本机文件都保留；点「恢复同步」继续）" : "未配置（填写并保存后启用；每 2 分钟自动同步）");
+    $("#sy-stop").style.display = st.enabled ? "" : "none";
+    $("#sy-resume").style.display = st.stopped ? "" : "none";
+    renderSyncProgress(st);
+  } catch (e) { $("#sy-status").textContent = "状态读取失败：" + e.message; }
+  loadSchemes();
+  if ($("#sy-dlg-mgmt").classList.contains("open")) loadCloud();
+  if ($("#sy-dlg-trash").classList.contains("open")) loadTrash();
+}
+/* 【二级页 2026-10-30】同步管理/回收站弹层：打开时拉数据，Esc/遮罩/✕ 关闭 */
+function openDlg(id) {
+  const d = document.getElementById(id);
+  d.classList.add("open");
+  if (id === "sy-dlg-mgmt") { loadCloud(); loadSyncStatusOnly(); }
+  if (id === "sy-dlg-trash") loadTrash();
+}
+function closeDlg(d) { d.classList.remove("open"); }
+document.querySelectorAll(".sy-dlg").forEach(d => {
+  d.addEventListener("click", e => { if (e.target === d) closeDlg(d); });
+  d.querySelectorAll(".sy-dlg-close").forEach(b => b.onclick = () => closeDlg(d));
+});
+document.addEventListener("keydown", e => {
+  if (e.key === "Escape") document.querySelectorAll(".sy-dlg.open").forEach(closeDlg);
+});
+$("#sy-open-mgmt").onclick = () => openDlg("sy-dlg-mgmt");
+$("#sy-open-trash").onclick = () => openDlg("sy-dlg-trash");
+/* 弹层打开时同步状态行（停用/恢复按钮可见性） */
+async function loadSyncStatusOnly() {
+  try {
+    const st = await api("GET", "/api/sync/status");
+    $("#sy-stop").style.display = st.enabled ? "" : "none";
+    $("#sy-resume").style.display = st.stopped ? "" : "none";
+  } catch (e) { /* 忽略 */ }
+}
+/* 同步进度条（文件级：active=本轮进行中，idle=完成态成绩单） */
+const fmtMB = b => b >= 1048576 ? (b / 1048576).toFixed(1) + " MB" : (b / 1024).toFixed(1) + " KB";
+function renderSyncProgress(st) {
+  const box = $("#sy-progress"), bar = $("#sy-prog-bar"), txt = $("#sy-prog-text");
+  const p = st.progress;
+  if (!p) { box.style.display = "none"; return; }
+  const moved = p.up_files + p.down_files;
+  if (p.active) {
+    box.style.display = "";
+    const pct = p.total > 0 ? Math.min(100, Math.round(p.cur * 100 / p.total)) : (moved ? 50 : 3);
+    bar.style.width = pct + "%";
+    bar.style.background = "var(--acc,#4a9)";
+    txt.textContent = `⟳ 同步中 ${p.cur}/${p.total || "?"}（${pct}%）${p.cur_name ? " · " + p.cur_name : ""}` +
+      (moved ? `（已 ↑${p.up_files} 个 ${fmtMB(p.up_bytes)} / ↓${p.down_files} 个 ${fmtMB(p.down_bytes)}）` : "");
+  } else if (moved || st.last_sync) {
+    box.style.display = "";
+    bar.style.width = "100%";
+    bar.style.background = "var(--acc,#4a9)";
+    /* 【完成文案 2026-10-30 用户需求】传完明确写「上传完毕/同步完毕」：
+       只有上传=上传完毕；有下载=同步完毕。无改动=同步完毕（无改动）。 */
+    txt.textContent = moved
+      ? (p.down_files > 0
+          ? `✓ 同步完毕（100%）｜↑ 上传 ${p.up_files} 个（${fmtMB(p.up_bytes)}）｜↓ 下载 ${p.down_files} 个（${fmtMB(p.down_bytes)}）`
+          : `✓ 上传完毕（100%）｜↑ 上传 ${p.up_files} 个（${fmtMB(p.up_bytes)}）`) +
+        (st.last_error ? " ｜ ⚠ " + st.last_error : "")
+      : "✓ 同步完毕（100%）｜无文件改动（云端与本地一致）";
+  } else {
+    box.style.display = "none";
+  }
+}
+/* 【全局 footer 进度条 2026-10-30 用户需求】缩放不同导致页内条滚出视口时
+   的常驻兜底：同步中走条；完成后显示「同步完毕/上传完毕」文字，60s 无
+   新动静自动隐藏。2s 轮询不限 tab（页内条只在云同步 tab 可见时更新）。 */
+let footSyncLastActive = 0;
+async function pollSyncProgress() {
+  let st = null;
+  try { st = await api("GET", "/api/sync/status"); } catch (e) { return; }
+  const fs = $("#foot-sync");
+  if (!st || !st.progress) { fs.style.display = "none"; return; }
+  const p = st.progress, moved = p.up_files + p.down_files;
+  const tabVisible = document.getElementById("tab-sync").classList.contains("on");
+  if (tabVisible) renderSyncProgress(st);
+  if (p.active) {
+    footSyncLastActive = Date.now();
+    fs.style.display = "inline-flex";
+    const pct = p.total > 0 ? Math.min(100, Math.round(p.cur * 100 / p.total)) : (moved ? 50 : 3);
+    $("#foot-sync-bar").style.width = pct + "%";
+    $("#foot-sync-text").textContent = `⟳ 同步 ${p.cur}/${p.total || "?"}（${pct}%）${p.cur_name ? " · " + p.cur_name : ""}`;
+  } else if (moved && Date.now() - footSyncLastActive < 60000) {
+    fs.style.display = "inline-flex";
+    $("#foot-sync-bar").style.width = "100%";
+    $("#foot-sync-text").textContent = (p.down_files > 0
+      ? `✓ 同步完毕 ｜↑${p.up_files} 个 ${fmtMB(p.up_bytes)} ｜↓${p.down_files} 个 ${fmtMB(p.down_bytes)}`
+      : `✓ 上传完毕 ｜↑${p.up_files} 个 ${fmtMB(p.up_bytes)}`);
+  } else {
+    fs.style.display = "none";
+  }
+}
+setInterval(pollSyncProgress, 2000);
+/* 方案勾选列表（本地 ∪ 云端） */
+async function loadSchemes() {
+  try {
+    const r = await api("GET", "/api/sync/schemes");
+    const box = $("#sy-schemes"); box.innerHTML = "";
+    if (!r.schemes || !r.schemes.length) {
+      box.innerHTML = '<span class="sub">码表文件夹里还没有方案目录。新建方案文件夹后刷新即可。</span>';
+      return;
+    }
+    r.schemes.sort((a, b) => (b.local - a.local) || a.name.localeCompare(b.name, "zh")).forEach(s => {
+      const lb = document.createElement("label");
+      lb.className = "checkline";
+      lb.style.cssText = "border:1px solid var(--bd);border-radius:8px;padding:6px 12px";
+      /* 【云端标记 2026-10-30】云端有的都标 ☁：本地+云端=☁已同步，
+         仅云端=☁整套下载（勾选即下载到本机） */
+      const cloudTag = s.cloud
+        ? (s.local ? ' <b title="云端已有此方案（与本地互相同步）">☁已同步</b>'
+                   : ' <b title="本机未装，云端已有">☁整套下载</b>')
+        : "";
+      lb.innerHTML = `<input type="checkbox" data-sy="${s.name}" ${s.selected ? "checked" : ""}>` +
+        ` ${s.name}${cloudTag}` +
+        ` <span class="sub">${s.local ? s.files + " 个文件" : "本机未装"}</span>`;
+      box.appendChild(lb);
+    });
+  } catch (e) { $("#sy-schemes").innerHTML = '<span class="sub">读取失败：' + e.message + "</span>"; }
+}
+$("#sy-sel-save").onclick = async () => {
+  const sel = [...document.querySelectorAll("#sy-schemes input[data-sy]")].filter(x => x.checked).map(x => x.dataset.sy);
+  try {
+    await api("POST", "/api/sync/select", { selected: sel });
+    msg(`已保存勾选（${sel.length} 个方案），开始同步…`, "ok");
+  } catch (e) { msg("保存失败：" + e.message, "err"); }
+  setTimeout(loadSync, 2000);
+};
+/* 云端管理面板 */
+const fmtKB = b => b >= 1048576 ? (b / 1048576).toFixed(1) + " MB" : (b / 1024).toFixed(1) + " KB";
+async function loadCloud() {
+  const box = $("#sy-cloud"), devs = $("#sy-devices"), sum = $("#sy-mgmt-summary");
+  try {
+    const r = await api("GET", "/api/sync/cloud");
+    if (!r.ok) { sum.textContent = r.msg || "未配置账号"; box.innerHTML = ""; devs.innerHTML = ""; return; }
+    if (!r.exists) { sum.textContent = "云端还没有同步数据（保存账号并勾选方案后自动上传）。"; box.innerHTML = ""; devs.innerHTML = ""; return; }
+    const devArr = Object.entries(r.devices || {});
+    sum.textContent = `云端数据来自「${r.last_device || "?"}」（${new Date(r.last_ts * 1000).toLocaleString()}）｜ ${devArr.length} 台设备参与同步｜ 含输入法配置（设置页的大部分选项）`;
+    devs.innerHTML = devArr.map(([n, t]) =>
+      `<span class="pill" title="最后活跃">${n} · ${new Date(t * 1000).toLocaleString()}</span>`).join("");
+    let html = "";
+    const sch = r.schemes || {};
+    for (const [name, e] of Object.entries(sch)) {
+      const files = e.files || {};
+      const n = Object.keys(files).length;
+      const state = n === 0 ? '<b style="color:#c60">⏳ 云端清单为空（等本机下一轮同步补传；若一直为空说明本机未勾选此方案或未运行）</b>'
+        : `${n} 个文件`;
+      const fl = Object.entries(files).map(([fn, f]) =>
+        `<div class="sub" style="padding-left:18px">└ ${fn} ｜ ${fmtKB(f.sz || 0)} ｜ ${f.mt ? new Date(f.mt).toLocaleString() : "?"}</div>`).join("");
+      html += `<div style="border:1px solid var(--bd);border-radius:8px;padding:8px 12px;margin-top:6px">
+        <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+          <b>${name}</b><span class="sub">${state} ｜ 最后上传：${e.by || "?"} · ${e.ts ? new Date(e.ts * 1000).toLocaleString() : ""}</span>
+          <span style="flex:1"></span>
+          <button data-unsync="${name}" title="此方案退出同步（云端与本地都保留不动）">取消同步</button>
+          <button data-delcloud="${name}" class="danger" title="删除云端该方案的全部文件（本机文件不动）">删除云端</button>
+        </div>${fl}</div>`;
+    }
+    box.innerHTML = html || '<span class="sub">云端还没有方案数据。</span>';
+    box.querySelectorAll("[data-unsync]").forEach(b => b.onclick = async () => {
+      const name = b.dataset.unsync;
+      const sel = [...document.querySelectorAll("#sy-schemes input[data-sy]")].filter(x => x.checked && x.dataset.sy !== name).map(x => x.dataset.sy);
+      await api("POST", "/api/sync/select", { selected: sel });
+      msg(`「${name}」已退出同步（云端与本地都保留）`, "ok"); loadSync();
+    });
+    box.querySelectorAll("[data-delcloud]").forEach(b => b.onclick = async () => {
+      const name = b.dataset.delcloud;
+      if (!confirm(`确定删除云端方案「${name}」的全部同步文件？\n（本机文件不会动；其他电脑将不再收到此方案的更新）`)) return;
+      const r2 = await api("POST", "/api/sync/cloud/delete", { scheme: name });
+      msg(r2.msg || "已提交删除", "ok"); setTimeout(loadCloud, 2500);
+    });
+  } catch (e) { sum.textContent = "云端信息读取失败：" + e.message; }
+}
+/* 回收站 */
+async function loadTrash() {
+  const box = $("#sy-trash");
+  try {
+    const r = await api("GET", "/api/sync/trash");
+    const sch = r.schemes || {};
+    let html = "";
+    for (const [name, arr] of Object.entries(sch)) {
+      html += `<div style="border:1px solid var(--bd);border-radius:8px;padding:8px 12px;margin-top:6px">
+        <b>${name}</b>（${arr.length} 份）` +
+        arr.map(f => `<div class="sub" style="padding-left:18px;display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+          <span style="flex:1">└ ${f.name} ｜ 存于 ${new Date(f.saved_ms).toLocaleString()} ｜ ${fmtKB(f.size || 0)}</span>
+          <button data-tr="${name}" data-f="${f.trash}">还原</button></div>`).join("") + "</div>";
+    }
+    box.innerHTML = html || '<span class="sub">回收站是空的（被同步覆盖/删除的旧文件会出现在这里）。</span>';
+    box.querySelectorAll("[data-tr]").forEach(b => b.onclick = async () => {
+      try {
+        const r2 = await api("POST", "/api/sync/trash/restore", { scheme: b.dataset.tr, trash: b.dataset.f });
+        msg(r2.msg, "ok"); loadTrash();
+      } catch (e) { msg("还原失败：" + e.message, "err"); }
+    });
+  } catch (e) { box.innerHTML = '<span class="sub">回收站读取失败：' + e.message + "</span>"; }
+}
+$("#sy-trash-clear").onclick = async () => {
+  if (!confirm("确定清空回收站？清空后无法还原。")) return;
+  try { const r = await api("POST", "/api/sync/trash/clear", {}); msg(r.msg, "ok"); loadTrash(); }
+  catch (e) { msg("清空失败：" + e.message, "err"); }
+};
+$("#sy-stop").onclick = async () => {
+  try { await api("POST", "/api/sync/enable", { enabled: false }); msg("同步已停止（云端与本机文件都保留）", "ok"); loadSync(); }
+  catch (e) { msg("操作失败：" + e.message, "err"); }
+};
+$("#sy-resume").onclick = async () => {
+  try { await api("POST", "/api/sync/enable", { enabled: true }); msg("同步已恢复", "ok"); loadSync(); }
+  catch (e) { msg("操作失败：" + e.message, "err"); }
+};
+$("#sy-logout").onclick = async () => {
+  if (!confirm("退出同步帐户？\n（清空本机保存的账号密码并停用同步；云端数据与本机文件都保留）")) return;
+  try { const r = await api("POST", "/api/sync/logout", {}); msg(r.msg, "ok"); loadSync(); }
+  catch (e) { msg("退出失败：" + e.message, "err"); }
+};
+$("#sy-delcloud").onclick = async () => {
+  if (!confirm("确定删除云端【全部】同步数据？\n（本机文件一律不动；删除后同步自动停止）")) return;
+  if (!confirm("再次确认：云端数据删了就没了（本机文件不动）。继续？")) return;
+  try { const r = await api("POST", "/api/sync/cloud/delete", {}); msg(r.msg || "已提交删除，稍候刷新查看", "ok"); setTimeout(loadSync, 3000); }
+  catch (e) { msg("删除失败：" + e.message, "err"); }
+};
+/* 同步表单 → save 载荷（密钥留空=__keep__ 不改已存值） */
+function syncPayload() {
+  const pass = $("#sy-pass").value;
+  return {
+    url: $("#sy-url").value.trim() || "https://dav.jianguoyun.com/dav/", user: $("#sy-user").value.trim(),
+    pass: pass === "" ? "__keep__" : pass,
+    device: $("#sy-device").value.trim()
+  };
+}
+$("#sy-save").onclick = async () => {
+  try {
+    await api("POST", "/api/sync/save", syncPayload());
+    msg("同步设置已保存，即将开始同步 ✓", "ok");
+  } catch (e) { msg("保存失败：" + e.message, "err"); }
+  setTimeout(loadSync, 1500);
+};
+$("#sy-test").onclick = async () => {
+  msg("测试连接中…");
+  try {
+    await api("POST", "/api/sync/save", syncPayload());
+    const r = await api("POST", "/api/sync/test", {});
+    msg(r.ok
+      ? (r.exists ? `连接成功：云端数据来自「${r.remote_device || "?"}」（${r.schemas ?? "?"} 个方案）` : "连接成功：云端为空（首次同步将创建）")
+      : "测试失败：" + r.msg, r.ok ? "ok" : "err");
+  } catch (e) { msg("测试失败：" + e.message, "err"); }
+  loadSync();
+};
+let syPoll = null;
+$("#sy-now").onclick = async () => {
+  try { await api("POST", "/api/sync/now", {}); msg("已触发同步…", "ok"); } catch (e) { msg("触发失败：" + e.message, "err"); }
+  clearInterval(syPoll); let n = 0;
+  syPoll = setInterval(async () => { await loadSync(); if (($("#sy-status").textContent || "").includes("空闲") || ++n > 20) clearInterval(syPoll); }, 1500);
+  loadSync();
+};
+loadSync();
 init();
 </script>
 </body>

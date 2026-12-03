@@ -9,9 +9,12 @@
 // （Rime 同拍），弱切分不压词典精确匹配（框@ennw 居首，虎爪/Rime 同）。
 const SENT_PHRASE_FRONT_FLOOR: f64 = -12.0;
 
+mod assets;
 pub mod dynamic;
 pub mod punct;
 pub mod session;
+
+pub use assets::{PreparedGlobalAssets, PreparedSchema};
 
 pub use punct::PairState;
 pub use session::{EarlyHistory, Session};
@@ -100,6 +103,12 @@ pub struct SentenceDecode {
 pub trait SentenceDecoder: Send + Sync {
     /// 富解码：raw（含选重后缀）→ 命中 + 提前上屏置信源。
     fn decode_rich(&self, raw: &str) -> std::sync::Arc<SentenceDecode>;
+    /// 【两段式提交档 2026-10-28】全量束解码兜底：显示/提前上屏可吃
+    /// 即时档（quick 束上限），提交只认全量。默认 None（解码器未实现
+    /// 两段式——mock/测试桩——⇒ 调用方跳过门控，行为与旧版一致）。
+    fn decode_rich_full(&self, _raw: &str) -> Option<std::sync::Arc<SentenceDecode>> {
+        None
+    }
     /// 字是否生僻（模型字频名次超阈值）——候选框生僻下沉判据。
     /// 默认 false（无模型实现时不下沉）。
     fn rare_hint(&self, _ch: char) -> bool {
@@ -363,8 +372,7 @@ const COMMIT_HISTORY_CAP: usize = 8;
 /// 调用方传入（码表前缀查询）。
 pub fn parse_rank_locks_keep_digits(
     raw: &str,
-    is_code_prefix: &dyn Fn(&str) -> bool,
-) -> RankLocks {
+    is_code_prefix: &dyn Fn(&str) -> bool) -> RankLocks {
     let chars: Vec<char> = raw.chars().collect();
     let mut base = String::new();
     let mut locks = Vec::new();
@@ -429,9 +437,11 @@ pub struct Engine {
     /// 用户数据目录
     pub data_dir: PathBuf,
     sentence: Option<Arc<dyn SentenceDecoder>>,
-    /// 神经重排结果缓存：key=committed_raw+raw → 有序候选文本
+    /// 神经重排结果缓存：key=模型代际/方案/编码/前文 → 有序候选文本。
     /// Arc 共享给 server 重排线程写入
     pub rerank_cache: Arc<std::sync::Mutex<std::collections::HashMap<String, Vec<String>>>>,
+    /// 同路径方案重载、用户词和解码器变化也必须隔离旧工作线程的迟到结果。
+    rerank_generation: u64,
     /// 单次按键内的提示音标签提示（select/page 覆盖默认 key/commit）
     sound_hint: Option<&'static str>,
     /// 上屏历史（跨 session，进程级，最新在前）——{重复上屏}/
@@ -445,6 +455,11 @@ pub struct Engine {
     opencc: Option<hufu_dict::OpenCc>,
     opencc_emoji: Option<hufu_dict::OpenCc>,
     opencc_loaded: bool,
+    /// 【方向切换重载 2026-11】已装载表对应的方向（Some(true)=简→繁 ST
+    /// 表，Some(false)=繁→简 TS 表）。方向在运行期可被设置页/方案热切
+    /// 改动，旧实现 opencc_loaded 一次定型 → 换了方向仍用旧表。装载
+    /// 门按 (loaded, dir) 双条件判定，方向一变即按新方向重载。
+    opencc_dir: Option<bool>,
     /// 【emoji 独立生效 2026-10-16】emoji 表懒加载独立旗——emoji 注解
     /// 与繁简转换解耦后，单开 emoji 不再连带加载 ST/TS 表（反之亦然）。
     opencc_emoji_loaded: bool,
@@ -456,24 +471,101 @@ pub struct Engine {
     /// config 后置位；host 在 process_key 出口读旗落盘（重启保留）。
     pub pending_config_save: bool,
     /// 【语料前缀挂起 2026-09-09】补充语料词编码变体（排序去重，懒建
-    /// +指纹失效）：full 是任一变体真前缀且剩余码 ≤ 挂起余量时压制
+    /// +方案/显式词图更新时失效）：full 是任一变体真前缀且剩余码 ≤ 挂起余量时压制
     /// 提前上屏——用户显式加权的词（如「蚩奼」sfcbtrq 简码 sfccbtrq
     /// 全码）应等后续键辨析走语料路径，而不是被高置信单字路径
     ///（证sf+不cb）抢跑分段。分道扬镳（后续键与全部变体不一致）后
     /// 自动恢复置信上屏。
-    supp_hold: std::sync::Mutex<Option<(String, Vec<String>, Vec<(String, String)>)>>,
-    /// 【修复标签 2026-09-11】user-adjust.log 写盘防抖：learn 原先每词
-    /// 开文件追加一行的写盘，改为内存累积（pending 行缓冲）+ 脏标记，
-    /// 节流落盘（距上次 ≥5s 且累积 ≥8 条才写），会话断段（process_key
-    /// 出口缓冲全空）强制 flush 兜底——频繁学习不再每词一次磁盘 IO，
-    /// 落盘行序与逐条写完全一致。
-    learn_log_pending: Vec<String>,
-    learn_log_last_flush: std::time::Instant,
+    supp_hold: std::sync::Mutex<Option<Arc<SupplementCache>>>,
+    /// 【T2-6 2026-11-07】user-adjust.log 异步批量写：行入 mpsc 通道，
+    /// 专用写线程持文件句柄合并 append（替代旧「内存缓冲+5s/8 条节流
+    /// +键线程 flush」——磁盘 IO 彻底离开按键线程；文件内容格式与行
+    /// 序不变，同一进程内保持时序）。通道满（1024）丢弃并计数：学习
+    /// 日志尽力而为。写线程懒起（首条日志才建），Engine drop 关发送
+    /// 端 + join，不丢已入队条目。
+    learn_log_tx: Option<std::sync::mpsc::SyncSender<String>>,
+    learn_log_worker: Option<std::thread::JoinHandle<()>>,
+    learn_log_dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
     /// 【三十六修】会话学习保留：add_word 只写内存 user_dict，
     /// reload_user_data 按文件重建会把会话内自动调频无痕清零——
     /// learn 时登记 (code,text)→次数，reload 重建后回放（用户本会话
     /// 显式 {删除} 过的词跳过）。切方案时清空（码义随方案变）。
     session_learned: std::collections::HashMap<(String, String), u32>,
+    /// 【T2-5b 2026-11-07】Ctrl+M 后台切方案在途状态：键处理只标记
+    /// pending 立即返回（旧键内同步 Schema::load 大方案 0.1-2s 单键
+    /// 卡死），后台线程装载、键/选词入口原子应用（见
+    /// apply_pending_schema_switch）。在途时再按 Ctrl+M 忽略（不叠加
+    /// 装载）；装载失败清 pending 保留旧方案。
+    switch_pending: Option<SwitchPending>,
+    /// 【T3-b 2026-11-07】候选数据代际：任何可能改变候选序/词典的入口
+    /// （按键、选词学习、调频/删词、切方案、用户数据重载）+1——
+    /// display_raw 单槽缓存按 (raw, 代际) 失效。
+    cand_ver: u64,
+    /// 【T3-b 2026-11-07】display_raw 单槽缓存 (raw, cand_ver)→结果：
+    /// DLL ~40ms 轮询 + 同键多次 state() 不再重复 parse_locks+码表
+    /// 查询+候选重算；state(&self) 只读故用 Mutex 承载（引擎全程在
+    /// Host 锁内使用，无实际竞争）。
+    display_raw_cache: std::sync::Mutex<Option<(String, u64, String)>>,
+}
+
+struct SupplementCache {
+    codes: Vec<String>,
+    pairs: Vec<(String, String)>,
+}
+
+/// 【T2-5b 2026-11-07】后台切方案在途状态（见 Engine::switch_pending）：
+/// from=发起时 config.schema.current（应用端守卫——期间设置页/同步
+/// 路由已切走则结果作废，防旧结果覆盖新方案）。
+struct SwitchPending {
+    from: String,
+    target: String,
+    rx: std::sync::mpsc::Receiver<Result<PreparedSchema, std::io::Error>>,
+    retired: std::sync::mpsc::Sender<Result<Schema, PreparedSchema>>,
+    handle: std::thread::JoinHandle<()>,
+}
+
+/// 【T2-6 2026-11-07】learn 日志通道容量：满即丢弃计数（尽力而为）。
+const LEARN_LOG_CHANNEL_CAP: usize = 1024;
+
+/// 【T2-6 2026-11-07】user-adjust.log 专用写线程：持文件句柄批量
+/// append。唤醒即把通道内现存行合并成一次 write（批量合并不再需要
+/// 旧 5s/8 条节流）；句柄打开失败按批重试（与旧 flush 逐次 open 容
+/// 错同语义，失败批丢弃=尽力而为）。发送端全落（Engine drop 置
+/// None）→ recv 先排空剩余再退出：已入队条目不丢。行序=通道 FIFO=
+/// 逐条写序。
+fn learn_log_writer(
+    rx: std::sync::mpsc::Receiver<String>,
+    path: PathBuf,
+    dropped: std::sync::Arc<std::sync::atomic::AtomicU64>,
+) {
+    use std::io::Write;
+    let mut file: Option<std::fs::File> = None;
+    while let Ok(first) = rx.recv() {
+        let mut buf = first;
+        // 批量合并：把此刻已在通道里的行并成一次写
+        while let Ok(more) = rx.try_recv() {
+            buf.push_str(&more);
+        }
+        if file.is_none() {
+            file = std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&path)
+                .ok();
+        }
+        if let Some(f) = file.as_mut() {
+            // 【防回归修复(07-reg P3-2) 2026-11-07】写失败（外部删/改名
+            // 文件后句柄孤儿化）→弃句柄下批重开，恢复旧 ≥5s 重开的
+            // 自愈性，不再静默丢写到进程重启。
+            if f.write_all(buf.as_bytes()).is_err() {
+                file = None;
+            }
+        }
+    }
+    let n = dropped.load(std::sync::atomic::Ordering::Relaxed);
+    if n > 0 {
+        eprintln!("user-adjust.log 尽力而为丢弃 {n} 条（通道满/写线程不可用）");
+    }
 }
 
 impl Engine {
@@ -558,19 +650,25 @@ impl Engine {
             data_dir: data_dir.to_path_buf(),
             sentence: None,
             rerank_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            rerank_generation: 0,
             sound_hint: None,
             last_commit: String::new(),
             commit_history: std::collections::VecDeque::new(),
             opencc: None,
             opencc_emoji: None,
             opencc_loaded: false,
+            opencc_dir: None,
             opencc_emoji_loaded: false,
             pending_user_reload: false,
             pending_config_save: false,
             supp_hold: std::sync::Mutex::new(None),
-            learn_log_pending: Vec::new(),
-            learn_log_last_flush: std::time::Instant::now(),
+            learn_log_tx: None,
+            learn_log_worker: None,
+            learn_log_dropped: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session_learned: std::collections::HashMap::new(),
+            switch_pending: None,
+            cand_ver: 0,
+            display_raw_cache: std::sync::Mutex::new(None),
         };
         // 全局资源（反查/注释/拆分）大统一应用——见 apply_global_assets
         engine.apply_global_assets();
@@ -592,19 +690,25 @@ impl Engine {
             schema,
             sentence: None,
             rerank_cache: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            rerank_generation: 0,
             sound_hint: None,
             last_commit: String::new(),
             commit_history: std::collections::VecDeque::new(),
             opencc: None,
             opencc_emoji: None,
             opencc_loaded: false,
+            opencc_dir: None,
             opencc_emoji_loaded: false,
             pending_user_reload: false,
             pending_config_save: false,
             supp_hold: std::sync::Mutex::new(None),
-            learn_log_pending: Vec::new(),
-            learn_log_last_flush: std::time::Instant::now(),
+            learn_log_tx: None,
+            learn_log_worker: None,
+            learn_log_dropped: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             session_learned: std::collections::HashMap::new(),
+            switch_pending: None,
+            cand_ver: 0,
+            display_raw_cache: std::sync::Mutex::new(None),
         };
         engine.apply_global_assets();
         Ok(engine)
@@ -613,14 +717,24 @@ impl Engine {
     /// 注入整句解码器。
     pub fn set_sentence_decoder(&mut self, dec: Option<Arc<dyn SentenceDecoder>>) {
         self.sentence = dec;
+        self.rerank_generation = self.rerank_generation.wrapping_add(1);
+        // 【防回归修复(07-reg P3-3) 2026-11-07】句模型装载/卸载改变
+        // display_raw 的可用性但不动 schema——代际失效，堵缓存理论陈
+        // 旧命中窗口（同 raw+同代际但句可用性已翻转）。
+        self.cand_ver += 1;
         // 【语料词注入 2026-09-09】解码器（重）装载后用户词+补充语料
         // 变体词图重注入——新实例 user_words 为空，/jq 热重载整句后
         // 不重注会丢词。
-        self.sync_sentence_user_words();
+        self.inject_sentence_user_words();
     }
 
     pub fn sentence_decoder(&self) -> Option<&Arc<dyn SentenceDecoder>> {
         self.sentence.as_ref()
+    }
+
+    /// Guard lock-free resource preparation against same-path reloads and A/B/A.
+    pub fn resource_generation(&self) -> u64 {
+        self.rerank_generation
     }
 
     /// 【2026-09-06 大统一】全局资源应用：反查 / 拼音注释 / unicode
@@ -632,51 +746,9 @@ impl Engine {
     /// - 拆分：candidates.split_scheme（数据\拆分\<名>.拆分；空=关）。
     /// 【性能】反查保持懒加载：只设路径，真正装载见 ensure_reverse。
     pub fn apply_global_assets(&mut self) {
-        // 反查
-        let scheme = self.config.reverse.scheme.trim().to_string();
-        let global_rev = if scheme.is_empty() {
-            None
-        } else {
-            Some(self.data_dir.join("拼音反查").join(format!("{scheme}.txt")))
-        };
-        if let Some(p) = global_rev {
-            if p.exists() {
-                self.schema.reverse = None;
-                self.schema.reverse_path = Some(p);
-            }
-            // 全局文件缺失：保持 Schema::load 的方案目录探测（旧包回退）
-        } else {
-            // scheme 空 = 明确关闭反查
-            self.schema.reverse = None;
-            self.schema.reverse_path = None;
-        }
-        // 拼音注释（全局优先，回退方案目录探测结果）
-        let py = self.data_dir.join("注释").join("拼音.注释");
-        if py.exists() {
-            if let Ok(t) = hufu_dict::AnnotationTable::load(&py) {
-                self.schema.pinyin = Some(t);
-            }
-        }
-        // unicode 注释
-        let uc = self.data_dir.join("注释").join("unicode.注释");
-        if uc.exists() {
-            if let Ok(t) = hufu_dict::AnnotationTable::load(&uc) {
-                self.schema.unicode_block = Some(t);
-            }
-        }
-        // 拆分（split_scheme 空=关）
-        let ss = self.config.candidates.split_scheme.trim().to_string();
-        if ss.is_empty() {
-            self.schema.split = None;
-        } else {
-            let p = self.data_dir.join("拆分").join(format!("{ss}.拆分"));
-            if p.exists() {
-                if let Ok(t) = hufu_dict::AnnotationTable::load(&p) {
-                    self.schema.split = Some(t);
-                }
-            }
-            // 文件缺失：保持方案目录探测（旧包回退）
-        }
+        let prepared = Self::prepare_global_assets(&self.data_dir, &self.config);
+        let applied = self.apply_prepared_global_assets(prepared);
+        debug_assert!(applied);
     }
 
     /// 【性能】反查表按需装载：Schema::load 只记路径（冷启动省 ~700ms
@@ -690,7 +762,10 @@ impl Engine {
             return;
         };
         let t0 = std::time::Instant::now();
-        match ReverseTable::load(&p) {
+        // 【反查瘦身 2026-10-18】带规则 = reverse_path 指向全拼基表，
+        // 装载期逐音节编码派生（356,907 行毫秒级，0 跳过）。
+        let loaded = Self::prepare_reverse_table(&p, self.schema.reverse_rule);
+        match loaded {
             Ok(rt) => {
                 eprintln!(
                     "反查表已装载（懒加载 {:.0}ms）: {}",
@@ -701,6 +776,15 @@ impl Engine {
                 self.schema.reverse_path = None;
             }
             Err(e) => eprintln!("反查表 {} 装载失败: {e}", p.display()),
+        }
+    }
+
+    /// Read/derive a reverse table without holding an Engine or Host lock.
+    pub fn prepare_reverse_table(path: &Path, rule: Option<hufu_dict::ShuangpinRule>,
+    ) -> std::io::Result<ReverseTable> {
+        match rule {
+            Some(rule) => ReverseTable::load_derived(path, &rule),
+            None => ReverseTable::load(path),
         }
     }
 
@@ -729,8 +813,35 @@ impl Engine {
         self.disabled_symbol().unwrap_or_else(|| "·".to_string())
     }
 
+    /// A user-initiated background switch must win over automatic file reloads.
+    /// The result remains pending until a key/select operation applies it.
+    pub fn schema_switch_pending(&self) -> bool {
+        self.switch_pending.is_some()
+    }
+
     /// 切换方案。同时记录「最近方案对」供 Ctrl+M 往返切换。
     pub fn switch_schema(&mut self, name: &str) -> std::io::Result<()> {
+        // 【T2-5b 2026-11-07】同步切方案（设置页路由保持同步语义）：作废
+        // 在途后台切换——apply 端 from 守卫之外这里直接摘除，防其装载
+        // 结果晚到挤掉本次切换（装载失败也作废，语义保持）。不 join：
+        // 装载线程自然退出（不持锁，无死锁面），不阻塞本路由。
+        let _ = self.switch_pending.take();
+        // 【治本 2026-11-07】装载段抽到 load_schema_for（可在 Host 锁外
+        // 调用），应用段抽到 apply_schema——switch = prepare + apply，
+        // 行为与旧一体实现逐行等价。
+        let prepared = Self::prepare_schema_for(&self.data_dir, &self.config, name)?;
+        self.apply_prepared_schema(name, prepared)
+    }
+
+    /// 【治本 2026-11-07】纯装载段（不碰 self 状态，可在 Host 锁外调
+    /// 用）：空名防御 + Schema::load + 数据目录根全局个人存储表并入。
+    /// 三处共用同一口径：switch_schema、Ctrl+M 后台切换线程、server
+    /// 两段式路由 / apply_config 预装载（消双重装载）。
+    pub fn load_schema_for(
+        data_dir: &std::path::Path,
+        schema_dir: &str,
+        name: &str,
+    ) -> std::io::Result<Schema> {
         // 空名防御：dir.join("") = 码表根目录本身，Schema::load 会把
         // 所有方案子目录当一个方案读（实测挂死 30s+，Ctrl+M 卡死根源；
         // recent_pair 污染出空端时 target 即空名）。
@@ -740,17 +851,27 @@ impl Engine {
                 "empty schema name",
             ));
         }
-        let old = self.config.schema.current.clone();
-        let dir = Self::resolve_data_sub(&self.data_dir, &self.config.schema.dir).join(name);
+        let dir = Self::resolve_data_sub(data_dir, schema_dir).join(name);
         let mut schema = Schema::load(&dir)?;
         // 【个人存储表·数据目录 2026-10-16】切方案同口径并入数据目录根
         // 的全局个人存储表（改文件后切一次方案即热生效，不必重启 server）。
         for stem in ["个人存储表", "个人存储"] {
             for ext in ["txt", "yaml"] {
-                schema.merge_personal_file(&self.data_dir.join(format!("{stem}.{ext}")));
+                schema.merge_personal_file(&data_dir.join(format!("{stem}.{ext}")));
             }
         }
+        Ok(schema)
+    }
+
+    /// 【治本 2026-11-07】应用已装载方案（switch_schema 成功路径后半
+    /// 段）。兼容入口仍同步准备全局资源；锁敏感调用方应使用
+    /// prepare_schema_for + apply_prepared_schema，覆盖附加资源装载。
+    pub fn apply_schema(&mut self, name: &str, schema: Schema) -> std::io::Result<()> {
+        let _ = self.switch_pending.take();
+        self.rerank_generation = self.rerank_generation.wrapping_add(1);
+        let old = self.config.schema.current.clone();
         self.schema = schema;
+        self.invalidate_supplement_cache();
         // 【三十六修】会话学习按 (code,text) 登记，码义随方案变——
         // 切方案即作废，防跨方案错配回放。
         self.session_learned.clear();
@@ -761,13 +882,112 @@ impl Engine {
         if old != name && !old.is_empty() {
             self.config.schema.recent_pair = Some((old, name.to_string()));
         }
+        // 【T3-b 2026-11-07】方案已换（词典/调整/用户词全新）——display_raw
+        // 缓存代际失效。
+        self.cand_ver += 1;
         Ok(())
+    }
+
+    /// 【T2-5b 2026-11-07】后台装载切方案（Ctrl+M 键路专用）：键处理只
+    /// 置 pending 立即返回（旧键内同步 Schema::load 0.1-2s 单键卡死），
+    /// Schema::load + 数据目录根个人存储表并入（与 switch_schema 同口径）
+    /// 在后台线程执行，结果经通道回传，apply_pending_schema_switch 在
+    /// 键/选词入口原子应用。装载失败：清 pending 保留旧方案，诊断走
+    /// eprintln（键路径原本无 state 错误通道，同 ensure_reverse 先例）。
+    fn begin_schema_switch(&mut self, target: &str) {
+        let data_dir = self.data_dir.clone();
+        let config = self.config.clone();
+        let target = target.to_string();
+        let target_bg = target.clone();
+        let (tx, rx) = std::sync::mpsc::channel::<Result<PreparedSchema, std::io::Error>>();
+        let (retired, reclaim) = std::sync::mpsc::channel::<Result<Schema, PreparedSchema>>();
+        let handle = std::thread::spawn(move || {
+            // 与 switch_schema 相同的装载段（【治本 2026-11-07】随装载段
+            // 抽出而复用 load_schema_for，单一口径）
+            let res = Self::prepare_schema_for(&data_dir, &config, &target_bg);
+            let ready = res.is_ok();
+            if tx.send(res).is_ok() && ready {
+                // Reuse this worker for old/cancelled large schema destruction.
+                // Cancelling/dropping SwitchPending disconnects reclaim as well.
+                if let Ok(old) = reclaim.recv() {
+                    drop(old);
+                }
+            }
+        });
+        self.switch_pending = Some(SwitchPending {
+            from: self.config.schema.current.clone(),
+            target: target.to_string(),
+            rx,
+            retired,
+            handle,
+        });
+    }
+
+    /// 【T2-5b 2026-11-07】原子应用后台装载结果：装载在途（Empty）不
+    /// 打断当前键；已完成则一次性换 schema——等价 switch_schema 成功
+    /// 路径的后半段（schema 交换/会话学习清空/全局资源/方案名/最近方
+    /// 案对），组字在场时按新方案重算候选（快照不残留旧方案候选）。
+    /// from 守卫：期间设置页/同步路由已切走（current ≠ 发起时）则结果
+    /// 作废，防旧结果覆盖新方案。失败/线程夭折：清 pending 保留旧方案。
+    fn apply_pending_schema_switch(&mut self, session: &mut Session) {
+        // 先在只读借用内取结果（借用随本 match 结束），再动 self——
+        // Disconnected 分支需要 take 摘除 pending，不能在 p 借用中做。
+        enum PendingOutcome {
+            Ok(PreparedSchema),
+            Err(std::io::Error),
+            Dead,
+        }
+        let outcome = match self.switch_pending.as_ref() {
+            None => return,
+            Some(p) => match p.rx.try_recv() {
+                Ok(Ok(s)) => PendingOutcome::Ok(s),
+                Ok(Err(e)) => PendingOutcome::Err(e),
+                Err(std::sync::mpsc::TryRecvError::Empty) => return, // 仍在装载
+                // 装载线程夭折（防御，理论不可达）：清 pending 保留旧方案
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => PendingOutcome::Dead,
+            },
+        };
+        let pending = self.switch_pending.take().unwrap();
+        match outcome {
+            PendingOutcome::Dead => {
+                eprintln!(
+                    "Ctrl+M 切方案线程夭折，保留旧方案 {}/{}",
+                    pending.from, pending.target
+                );
+            }
+            PendingOutcome::Err(e) => {
+                eprintln!(
+                    "Ctrl+M 切方案装载失败（保留旧方案 {}→{}）: {e}",
+                    pending.from, pending.target
+                );
+            }
+            PendingOutcome::Ok(prepared) => {
+                if self.config.schema.current != pending.from {
+                    let _ = pending.retired.send(Err(prepared));
+                    return; // 期间已有同步切方案/apply_config 接管——结果作废
+                }
+                let name = pending.target.clone();
+                if !prepared.matches(&self.data_dir, &self.config) {
+                    let _ = pending.retired.send(Err(prepared));
+                    self.begin_schema_switch(&name);
+                    return;
+                }
+                let old = self.install_prepared_schema(&name, prepared);
+                let _ = pending.retired.send(Ok(old));
+                // 【防回归修复(07-reg P3-1) 2026-11-07】对齐旧同步语义：
+                // 切方案即清组字。原实现此处 refresh_candidates 会让「用
+                // 户所见旧方案候选列表上的选重索引」落到新方案列表（装
+                // 载恰在选重键前完成的毫秒级窗口内选错词）。
+                session.clear();
+            }
+        }
     }
 
     /// 重新加载用户数据（【格式统一 2026-09-06】统一在 用户调整.txt：
     /// {置顶}/{添加}/{删除}/{加权} 标记格式；词行由 {添加} 分拣产生），
     /// 码表主体不重载。旧 用户词.txt 只读兼容（历史数据）。
     pub fn reload_user_data(&mut self) {
+        self.rerank_generation = self.rerank_generation.wrapping_add(1);
         let dir = self.schema.dir.clone();
         let mut dict_all: Vec<String> = Vec::new();
         let mut replay: Vec<String> = Vec::new();
@@ -807,6 +1027,8 @@ impl Engine {
         }
         // 【用户词注入整句 2026-09-06】加词后整句词图同步热更
         self.sync_sentence_user_words();
+        // 【T3-b 2026-11-07】用户词/调整整体重建——display_raw 缓存代际失效
+        self.cand_ver += 1;
     }
 
     /// 把用户词库同步进整句解码器（去重后的 code→text 列表；
@@ -815,6 +1037,13 @@ impl Engine {
     /// 一并注入 rank1 段——语料词在打字中途即登顶候选（此前靠 supp_
     /// bonus 终点翻盘太晚），与挂起护栏互补。
     pub fn sync_sentence_user_words(&self) {
+        // This is the explicit word-graph update boundary (reload/new decoder).
+        // Rebuild here, never fingerprint and deep-clone all pairs per key.
+        self.invalidate_supplement_cache();
+        self.inject_sentence_user_words();
+    }
+
+    fn inject_sentence_user_words(&self) {
         if let Some(dec) = &self.sentence {
             let mut seen = std::collections::HashSet::new();
             let mut words: Vec<(String, String)> = self
@@ -836,11 +1065,12 @@ impl Engine {
                     words.push(e);
                 }
             }
-            for (code, word) in self.supp_pairs() {
+            let supplement = self.supplement_cache();
+            for (code, word) in &supplement.pairs {
                 // 码表已有同码同词段（beam 内去重）也注入无害，但去重
                 // 省 beam 展开；单字语料不注入（码表本身有，挂起已够）
                 if word.chars().count() >= 2 && seen.insert((code.clone(), word.clone())) {
-                    words.push((code, word));
+                    words.push((code.clone(), word.clone()));
                 }
             }
             dec.set_user_words(&words);
@@ -892,9 +1122,7 @@ impl Engine {
                 // 【小键盘映射 2026-11】VK 0x60-0x6F → num0-9/num./num+/
                 // num-/num*/num/numEnter（键帽语义）。与主排数字分开
                 // 身份：主排 Char('5') 是选重键，小键盘可独立映射。
-                KeyCode::Numpad(c) if c.is_ascii_digit() => {
-                    return Some(format!("num{c}"))
-                }
+                KeyCode::Numpad(c) if c.is_ascii_digit() => return Some(format!("num{c}")),
                 KeyCode::Numpad('+') => "numadd",
                 KeyCode::Numpad('-') => "numsub",
                 KeyCode::Numpad('*') => "nummul",
@@ -1061,9 +1289,10 @@ impl Engine {
                 if !composing {
                     return None;
                 }
-                let idx = (session.page
-                    * self.config.candidates.page_size.max(1))
-                    .min(session.candidates.len().saturating_sub(1));
+                // 【顶字页基准 2026-10-26 审计】与空格/标点顶字/Shift 顶屏
+                // 同口径：顶 session.selected（翻页跟随/↑↓ 高亮后的当前项），
+                // 原实现恒取页首项，高亮移走后 top 上屏项与预览不一致。
+                let idx = self.top_commit_base(session);
                 let pick = session.candidates.get(idx).cloned()?;
                 let (mut text, back) = self.resolve_commit_pair(&pick.commit_text().to_string());
                 if text.starts_with('{') {
@@ -1086,8 +1315,7 @@ impl Engine {
                 }
                 if composing && !session.candidates.is_empty() {
                     let (first, fback) = self.resolve_commit_pair(
-                        &session.candidates[0].commit_text().to_string(),
-                    );
+                        &session.candidates[0].commit_text().to_string());
                     session.clear();
                     let mut o =
                         KeyOutcome::commit(format!("{first}{t}"), self.state(session));
@@ -1103,6 +1331,13 @@ impl Engine {
 
     /// 处理一次按键。
     pub fn process_key(&mut self, session: &mut Session, key: KeyInput) -> KeyOutcome {
+        // 【T2-5b 2026-11-07】后台切方案结果到达 → 先原子应用再处理本键
+        //（键内不再同步 Schema::load，Ctrl+M 单键卡 0.1-2s 根治；应用
+        // 语义=switch_schema 成功路径后半段，见 apply_pending_schema_switch）。
+        self.apply_pending_schema_switch(session);
+        // 【T3-b 2026-11-07】按键可能带动学习/调频等候选数据变更——
+        // display_raw 缓存按代际失效（raw 本身在缓存键里，输入变化即失效）。
+        self.cand_ver += 1;
         if !key.is_press {
             return KeyOutcome::passthrough();
         }
@@ -1123,17 +1358,19 @@ impl Engine {
             self.pending_user_reload = false;
             self.reload_user_data();
         }
-        // 【修复标签 2026-09-11】会话断段（缓冲全空/候选框消失）——
-        // user-adjust.log 防抖缓冲强制落盘：不足节流阈值（<8 条或
-        // <5s）的尾部学习记录也不丢。缓冲为空时 no-op，零额外 IO。
-        if session.raw.is_empty()
-            && session.pending_commit.is_none()
-            && session.candidates.is_empty()
-        {
-            self.learn_log_flush(true);
-        }
+        // 【T2-6 2026-11-07】旧「会话断段强制 flush user-adjust.log」兜底
+        // 撤销：日志已改异步写线程（见 learn_log_send），键路不再触盘；
+        // 已入队条目由写线程落盘 + Engine Drop 关通道 join 兜底，不丢。
         // 提示音标签（前端按数据目录 sounds/<tag>.wav 播放）
-        if self.config.sound.enabled && out.consumed {
+        let typing_passthrough = !key.modifiers.ctrl
+            && !key.modifiers.alt
+            && !key.modifiers.meta
+            && match key.key {
+                KeyCode::Backspace | KeyCode::Space => true,
+                KeyCode::Char(c) | KeyCode::Numpad(c) => c.is_ascii_digit(),
+                _ => false,
+            };
+        if self.config.sound.enabled && (out.consumed || typing_passthrough) {
             let tag = self.sound_hint.unwrap_or(if out.commit.is_some() {
                 "commit"
             } else {
@@ -1152,7 +1389,12 @@ impl Engine {
         //   （passthrough 的可打印字符也并入：consumed+commit ".<c>"，
         //   保证数字/空格等直通字符不丢；非可打印键罕见，commit "."
         //   +吞键，可接受）
-        if session.raw == "." {
+        // 【P2-1 2026-11】pending-dot 改用独立会话字段 dot_session 标记
+        //（旧实现判 raw=="."）：`.` 在编码字母表里（快符 .zd 类）时
+        // 编码起段的 raw 也是 "."——两态撞车会让 `.zd` 码永远进不来。
+        // 现在只有「数字尾按 .」置 dot_session；编码起段保持 false。
+        if session.dot_session {
+            session.dot_session = false;
             let m = key.modifiers;
             if let Some(c) = key.key.as_char() {
                 if !m.ctrl && !m.alt {
@@ -1253,7 +1495,16 @@ impl Engine {
                     // 空名防御：recent_pair 可能被历史 bug 污染出空端
                     // （启动期 current="" 时的切换），空目标直接放弃。
                     if let Some(t) = target.filter(|t| !t.is_empty()) {
-                        if t != self.config.schema.current && self.switch_schema(&t).is_ok() {
+                        if t != self.config.schema.current {
+                            // 【T2-5b 2026-11-07】原因：大方案键内同步
+                            // Schema::load 0.1-2s 单键卡死。手段：后台装载
+                            //（begin_schema_switch）+ 键/选词入口原子应用，
+                            // 本键立即清组字返回快速响应。pending 在途时
+                            // 忽略新请求（不叠加装载；简单可靠——装载完成
+                            // 后按最新 config 裁决去留）。
+                            if self.switch_pending.is_none() {
+                                self.begin_schema_switch(&t);
+                            }
                             session.clear();
                             return KeyOutcome::consumed(self.state(session));
                         }
@@ -1440,14 +1691,16 @@ impl Engine {
                 session.chinese = !session.chinese;
                 // 【切英文态清锁大写 2026-10-12】同其余切换路径口径。
                 session.caps_lock = false;
-                session.pair.reset();
+                // 【引号配对跨中英切换 2026-11-08】切英文不再清 PairState：
+                // 中文态打的 “ 需要切回后仍输出 ” 闭合（引号配对是文档
+                // 上下文属性，中间英文片段不影响；晴/搜狗同口径）。
                 return KeyOutcome::consumed(self.state(session));
             }
             let raw = std::mem::take(&mut session.raw);
             session.candidates.clear();
             session.chinese = false;
             session.caps_lock = false;
-            session.pair.reset();
+            // 同上：编码上屏切英文同样保持引号配对状态。
             if self.config.general.commit_raw_on_en_switch {
                 return KeyOutcome::commit(raw, self.state(session));
             }
@@ -1502,11 +1755,13 @@ impl Engine {
                     // 【Tab 双模式 2026-09-08】关闭清屏 = 选重导航档：
                     // 按一下高亮移到下一候选（同方向键↓），空格上屏
                     //——不是一键选定；不再是翻页（翻页由 -/= 翻页键承担）。
-                    self.on_updown(session, 1)
+                    // 【Tab 循环 2026-10-21 用户拍板】末位再按 Tab 回卷到首选
+                    //（原来走到最后就顶住不动）；↑↓ 保持钳制语义不变。
+                    self.on_updown(session, 1, true)
                 }
             }
-            KeyCode::Up => self.on_updown(session, -1),
-            KeyCode::Down => self.on_updown(session, 1),
+            KeyCode::Up => self.on_updown(session, -1, false),
+            KeyCode::Down => self.on_updown(session, 1, false),
             KeyCode::PageDown => {
                 if session.raw.is_empty() {
                     KeyOutcome::passthrough()
@@ -1720,6 +1975,9 @@ impl Engine {
                     .unwrap_or(false)
             {
                 session.raw = ".".into();
+                // 【P2-1 2026-11】置 pending-dot 旗：与「`.` 起段编码」
+                // 的 raw=="." 区分开（见 process_key_inner 开头）。
+                session.dot_session = true;
                 self.refresh_candidates(session);
                 return KeyOutcome::consumed(self.state(session));
             }
@@ -1807,8 +2065,7 @@ impl Engine {
             // 【{撤回} 2026-11】顶屏首选走 pair 解析：{撤回}=空文本+回删
             //（back 并入 KeyOutcome），其余功能词同 resolve_dynamic。
             let (first, back) = self.resolve_commit_pair(
-                &session.candidates[idx].commit_text().to_string(),
-            );
+                &session.candidates[idx].commit_text().to_string());
             // 【引导键连动 2026-10-10】编码态同样连动「关闭反查时按引导键」
             // 选项——用户实锤：配了 ` 反查开着时编码态按 ` 仍出 ·（旧代码
             // 反查可用硬编码 ·，选项只在反查关闭时生效）。统一：配什么出
@@ -1831,7 +2088,22 @@ impl Engine {
         // 【；去特化 2026-10-08】本分支 =「; 不引导」统一落点：除开关
         // 关闭外，方案无 ; 数据（092K 类）同样落此——; 就是普通符号键。
         if c == ';' && !shift && !self.semicolon_guide_active() {
+            // 【整句空码豁免 2026-10-25】候选空+整句激活+; 是选重键时
+            // 不清屏直出「；」：空窗常是打码中途态——raw 未超最大码长
+            // 时解码器只按整码出候选、不跨段切分（借来 3 码表打 suw：
+            // su|w 各自成码但 suw 无此码→空窗），清屏会把半截编码整个
+            // 丢掉（实测删快符+借码表 suw; 只出「；」）。与下方数字/
+            // 符号空码分支的 auto_clear_empty 整句豁免同款口径：交
+            // on_rank_key 锁路径（探测码含锁可解出 suw→让我们）；'
+            // 三选键本就无此拦截、同场景走的就是这条路。非整句或 ;
+            // 非选重键维持清屏直出原语义（空码=死码/纯标点档）。
+            let is_select_key = c == self.config.candidates.second_select
+                || c == self.config.candidates.third_select
+                || self.custom_select_rank(c).is_some();
             if session.candidates.is_empty() {
+                if self.sentence_active() && is_select_key {
+                    return self.on_rank_key(session, c);
+                }
                 session.clear();
                 return KeyOutcome::commit("；".to_string(), self.state(session));
             }
@@ -2318,13 +2590,17 @@ impl Engine {
                     self.learn(&first);
                 }
                 // 与 commit_first_inline 同口径：功能词 pair/动态解析
-                let (mut text, back, _) = self.resolve_dyn_pair(&first.commit_text().to_string());
+                let (mut text, back, did) = self.resolve_dyn_pair(&first.commit_text().to_string());
                 if text.starts_with('{') {
                     text = self.resolve_dynamic(&text);
                 }
                 session.clear();
-                session.pending_commit = Some(text);
-                session.pending_back = Some(back);
+                // 【P2-3】无对象功能词（did=false）不置空提交：编码键
+                // 已作输入消耗，清屏后直接结束，不再冒空 commit。
+                if did {
+                    session.pending_commit = Some(text);
+                    session.pending_back = Some(back);
+                }
                 return;
             }
             if !exact_hits.is_empty() {
@@ -2347,9 +2623,12 @@ impl Engine {
                 // 顶屏（learn 上面已跳过功能词学习，无副作用）。
                 // 【{撤回} 2026-11】走 pair 解析：{撤回}=空文本+回删，
                 // pending_back 由 take_or_state 透传。
-                let (text, back, _) = self.resolve_dyn_pair(&first.commit_text().to_string());
-                session.pending_commit = Some(text);
-                session.pending_back = Some(back);
+                let (text, back, did) = self.resolve_dyn_pair(&first.commit_text().to_string());
+                // 【P2-3】无对象功能词不置空提交（键已作编码消耗）。
+                if did {
+                    session.pending_commit = Some(text);
+                    session.pending_back = Some(back);
+                }
                 return;
             }
             // 追加前也无候选：空码清屏【码长 max+1 语义 2026-09-11 用户
@@ -2428,9 +2707,7 @@ impl Engine {
             && session.mode == InputMode::Normal
             && !session.raw.is_empty()
             && !session.raw.starts_with([';', '/', '\\'])
-            && session.raw.chars().all(|x| {
-                x.is_ascii_lowercase() || matches!(x, ';' | '\'' | '0'..='9')
-            })
+            && session.raw.chars().all(|x| x.is_ascii_lowercase() || matches!(x, ';' | '\'' | '0'..='9'))
         {
             self.sound_hint = Some("select");
             // 名次基准 = 候选框显示序（置顶/用户词参与排序）。
@@ -2473,10 +2750,19 @@ impl Engine {
                     Some(cand) => {
                         self.sound_hint = Some("select");
                         // 【{撤回} 2026-11】功能词选中走 pair 解析。
-                        let (mut text, back, _) =
+                        let (mut text, back, did) =
                             self.resolve_dyn_pair(&cand.commit_text().to_string());
                         if text.starts_with('{') {
                             text = self.resolve_dynamic(&text);
+                        }
+                        // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                        // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                        // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                        // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                        // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                        // 输入插进文档。两种都比「无反应」更糟。
+                        if !did {
+                            return KeyOutcome::consumed(self.state(session));
                         }
                         session.selected =
                             abs_idx.min(session.candidates.len().saturating_sub(1));
@@ -2486,7 +2772,7 @@ impl Engine {
                         st.preedit = String::new();
                         let mut o = KeyOutcome::commit(text, st);
                         o.back = back;
-                        o
+                        o.with_selection(disp_rank as u8)
                     }
                     None => KeyOutcome::consumed(self.state(session)),
                 };
@@ -2529,9 +2815,7 @@ impl Engine {
                         }
                     })
                 });
-            let dec_chunk: Option<String> = dec_tail.map(|(s, e)| {
-                base_now.chars().skip(s).take(e - s).collect::<String>()
-            });
+            let dec_chunk: Option<String> = dec_tail.map(|(s, e)| base_now.chars().skip(s).take(e - s).collect::<String>());
             let dec_authoritative = dec_chunk
                 .as_ref()
                 .map(|c| !c.is_empty() && c.chars().all(|k| k.is_ascii_lowercase()))
@@ -2629,13 +2913,22 @@ impl Engine {
                             st.preedit = String::new();
                             // 【{撤回} 2026-11】选中词走 pair 解析：
                             // {撤回}=空文本+回删（back 随 KeyOutcome 透传）。
-                            let (mut text, back, _) = self.resolve_dyn_pair(&pk);
+                            let (mut text, back, did) = self.resolve_dyn_pair(&pk);
                             if text.starts_with('{') {
                                 text = self.resolve_dynamic(&text);
                             }
+                            // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                            // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                            // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                            // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                            // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                            // 输入插进文档。两种都比「无反应」更糟。
+                            if !did {
+                                return KeyOutcome::consumed(self.state(session));
+                            }
                             let mut o = KeyOutcome::commit(text, st);
                             o.back = back;
-                            return o;
+                            return o.with_selection(disp_rank as u8);
                         }
                         // 【多段/带锁流前缀未上屏 2026-09-06】
                         // cbae3 = cb|ae → 「不」+行 =「不行」；
@@ -2657,9 +2950,7 @@ impl Engine {
                                         self.sentence.as_ref().and_then(|d| {
                                             let pd =
                                                 d.decode_rich(&prefix_raw);
-                                            pd.hits.first().map(|h| {
-                                                h.text.clone()
-                                            })
+                                            pd.hits.first().map(|h| h.text.clone())
                                         })
                                     });
                             if let Some(pt) = prefix_text {
@@ -2683,7 +2974,7 @@ impl Engine {
                                 }
                                 let mut o = KeyOutcome::commit(format!("{}{}", pt, pk2), st);
                                 o.back = back;
-                                return o;
+                                return o.with_selection(disp_rank as u8);
                             }
                         }
                     } else {
@@ -2701,13 +2992,22 @@ impl Engine {
                         st.preedit = String::new();
                         // 【{撤回} 2026-11】选中词走 pair 解析（{撤回}=
                         // 空文本+回删，back 随 KeyOutcome 透传）。
-                        let (mut text, back, _) = self.resolve_dyn_pair(&pk);
+                        let (mut text, back, did) = self.resolve_dyn_pair(&pk);
                         if text.starts_with('{') {
                             text = self.resolve_dynamic(&text);
                         }
+                        // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                        // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                        // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                        // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                        // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                        // 输入插进文档。两种都比「无反应」更糟。
+                        if !did {
+                            return KeyOutcome::consumed(self.state(session));
+                        }
                         let mut o = KeyOutcome::commit(text, st);
                         o.back = back;
-                        return o;
+                        return o.with_selection(disp_rank as u8);
                     }
                 }
             }
@@ -2726,7 +3026,7 @@ impl Engine {
                     if session.pending_commit.is_some() {
                         self.refresh_candidates(session);
                     }
-                    return self.take_or_state(session);
+                    return self.take_or_state(session).with_selection(disp_rank as u8);
                 }
                 return KeyOutcome::consumed(self.state(session));
             }
@@ -2735,6 +3035,7 @@ impl Engine {
             if dec_authoritative && picked.is_none() {
                 return KeyOutcome::consumed(self.state(session));
             }
+            let selected = picked.is_some();
             session.raw.push(suffix.unwrap_or(c));
             self.refresh_candidates(session);
             // 选重后缀也是一「键」：评估提前上屏（Rime 在 push_input 后统一评估）
@@ -2744,7 +3045,12 @@ impl Engine {
                     self.refresh_candidates(session);
                 }
             }
-            return self.take_or_state(session);
+            let out = self.take_or_state(session);
+            return if selected {
+                out.with_selection(disp_rank as u8)
+            } else {
+                out
+            };
         }
         // 非整句：按名次立即选重上屏
         // 【;/' 不进调频 2026-10-09 十八】虎整句无模型态：;/' = 码表
@@ -2840,7 +3146,12 @@ impl Engine {
                 return o;
             }
         }
-        self.select_candidate_ex(session, idx, true, no_learn)
+        let out = self.select_candidate_ex(session, idx, true, no_learn);
+        if out.commit.is_some() {
+            out.with_selection((idx + 1) as u8)
+        } else {
+            out
+        }
     }
 
     /// 【可延码判定 2026-10-09】raw 之后是否还有严格更长的编码（不含
@@ -2972,13 +3283,17 @@ impl Engine {
         }
         // 【{撤回} 2026-11】功能词走 pair 解析（{撤回} = 空提交+回删，
         // back 由 take_or_state 透传；顶屏场景 back=0 时即普通展开）。
-        let (mut text, back, _) = self.resolve_dyn_pair(&first.commit_text().to_string());
+        let (mut text, back, did) = self.resolve_dyn_pair(&first.commit_text().to_string());
         if text.starts_with('{') {
             text = self.resolve_dynamic(&text);
         }
         session.clear();
-        session.pending_commit = Some(text);
-        session.pending_back = Some(back);
+        // 【P2-3】无对象功能词（did=false）不置空提交：自动上屏键已作
+        // 编码消耗，清屏即止，不再冒空 commit 吞键。
+        if did {
+            session.pending_commit = Some(text);
+            session.pending_back = Some(back);
+        }
     }
 
     /// 【语料前缀挂起 2026-09-09】构建补充语料词的编码变体（code, word）
@@ -2987,38 +3302,34 @@ impl Engine {
     /// 合，如 蚩sfc+奼btrq=sfcbtrq）与全码（sfcc+btrq=sfccbtrq）全部
     /// 路径。双用途：①挂起判定（codes 排序前缀探测）；②整句词图注
     /// 入（rank1 段——语料词从打字中途就登顶候选，而非终点才翻盘）。
-    /// 指纹（方案名+语料全词+码表规模）变化即重建——/jq 热加词下一
-    /// 键生效。
-    fn supp_pairs(&self) -> Vec<(String, String)> {
-        let mut fp = String::with_capacity(64);
-        fp.push_str(&self.config.schema.current);
-        fp.push('\u{1}');
-        let supp = &self.schema.supplement.entries;
-        fp.push_str(&supp.len().to_string());
-        fp.push('\u{1}');
-        for e in supp {
-            fp.push_str(&e.word);
-            fp.push('\u{2}');
-            fp.push_str(&e.weight.to_string());
-            fp.push('\u{3}');
+    /// 切方案和 sync_sentence_user_words 显式失效；直接修改公开 schema
+    /// 的调用方也须调用 invalidate_supplement_cache（和候选缓存一样）。
+    fn supplement_cache(&self) -> Arc<SupplementCache> {
+        let mut guard = self.supp_hold.lock().unwrap_or_else(|p| p.into_inner());
+        if let Some(cache) = guard.as_ref() {
+            return Arc::clone(cache);
         }
-        fp.push('\u{1}');
-        fp.push_str(&self.schema.dict.entries.len().to_string());
-        let mut guard = self.supp_hold.lock().unwrap();
-        if let Some((old_fp, _, pairs)) = guard.as_ref() {
-            if *old_fp == fp {
-                return pairs.clone();
-            }
-        }
+        let cache = Arc::new(Self::build_supplement_cache(&self.schema));
+        *guard = Some(Arc::clone(&cache));
+        cache
+    }
+
+    /// Invalidate after directly replacing supplement contents or the main dict.
+    /// Production schema/word-graph application paths already call this.
+    pub fn invalidate_supplement_cache(&self) {
+        *self.supp_hold.lock().unwrap_or_else(|p| p.into_inner()) = None;
+    }
+
+    fn build_supplement_cache(schema: &Schema) -> SupplementCache {
         let mut pairs: Vec<(String, String)> = Vec::new();
-        for e in supp {
+        for e in &schema.supplement.entries {
             let chars: Vec<char> = e.word.chars().collect();
             if chars.is_empty() || chars.len() > 4 {
                 continue;
             }
             let mut combos: Vec<String> = vec![String::new()];
             for ch in chars {
-                let codes = self.schema.dict.codes_of(&ch.to_string());
+                let codes = schema.dict.codes_of(&ch.to_string());
                 if codes.is_empty() {
                     combos.clear();
                     break;
@@ -3043,8 +3354,7 @@ impl Engine {
         let mut codes: Vec<String> = pairs.iter().map(|(c, _)| c.clone()).collect();
         codes.sort();
         codes.dedup();
-        *guard = Some((fp, codes, pairs.clone()));
-        pairs
+        SupplementCache { codes, pairs }
     }
 
     /// full（已打全编码）是否被语料挂起：是任一变体真前缀（变体更
@@ -3054,11 +3364,8 @@ impl Engine {
         if self.schema.supplement.entries.is_empty() || full.is_empty() {
             return false;
         }
-        let _ = self.supp_pairs(); // 确保缓存已按当前指纹构建
-        let guard = self.supp_hold.lock().unwrap();
-        let Some((_, codes, _)) = guard.as_ref() else {
-            return false;
-        };
+        let cache = self.supplement_cache();
+        let codes = &cache.codes;
         let pos = codes.partition_point(|v| v.as_str() < full);
         if let Some(v) = codes.get(pos) {
             if v.len() > full.len() && v.starts_with(full) {
@@ -3189,9 +3496,17 @@ impl Engine {
         // 线（原硬编码 0.999）。HUFU_EARLY_STRONG_SHARE 可调（bench 探
         // 索用）：线上调→更多提案落入普通通道、按 early_need 多等——
         // 上屏更稀但每次攒字更多。
-        let strong_line = std::env::var("HUFU_EARLY_STRONG_SHARE")
-            .ok()
-            .and_then(|v| v.parse::<f64>().ok())
+        // 【性能 2026-10-26 审计】env 读取 OnceLock 化（bench 环境变量进
+        // 程内不变；Windows env::var 是环境块线性扫描+分配，原实现每键
+        // 最多 5-7 次裸调）。config 回落值仍逐键直读（热更新语义不变）。
+        static STRONG_SHARE_ENV: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+        let strong_line = STRONG_SHARE_ENV
+            .get_or_init(|| {
+                std::env::var("HUFU_EARLY_STRONG_SHARE")
+                    .ok()
+                    .and_then(|v| v.parse::<f64>().ok())
+            })
+            .clone()
             .unwrap_or(0.999);
         session.early_history.push(EarlyHistory {
             proposal: proposal.clone(),
@@ -3226,13 +3541,24 @@ impl Engine {
         // 【2026-09-06 热更新修复】原 OnceLock 缓存导致设置页切换上屏节奏
         // 预设后引擎仍用旧值（进程内只读一次 config）。改为逐键直读：
         // config 每键访问 + env::var 微秒级，early_commit 每键一次可忽略。
-        let need_k = std::env::var("HUFU_EARLY_NEED")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        // 【性能 2026-10-26 审计】同上：env 一次定型，config 逐键直读。
+        static NEED_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        static STRONG_NEED_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+        let need_k = NEED_ENV
+            .get_or_init(|| {
+                std::env::var("HUFU_EARLY_NEED")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .clone()
             .unwrap_or(self.config.sentence.early_need);
-        let strong_k = std::env::var("HUFU_EARLY_STRONG_NEED")
-            .ok()
-            .and_then(|v| v.parse::<usize>().ok())
+        let strong_k = STRONG_NEED_ENV
+            .get_or_init(|| {
+                std::env::var("HUFU_EARLY_STRONG_NEED")
+                    .ok()
+                    .and_then(|v| v.parse::<usize>().ok())
+            })
+            .clone()
             .unwrap_or(need_k);
         let cur_strong = session.early_history.last().map(|e| e.strong).unwrap_or(false);
         // 【六十六修·残码水位线】用户拍板算法：残算编码（live raw）>10
@@ -3275,9 +3601,15 @@ impl Engine {
         //   2 = 最后 2 键提案的公共前缀（折中：比 3 键窗长、比直出稳）
         // 公共前缀是 46% 上屏率天花板的机制根因（逐键提案分歧把每次
         // 上屏削到 ~1 字）。bench 实验开关，默认 0（产品行为不变）。
-        let stable_mode = std::env::var("HUFU_EARLY_STABLE")
-            .ok()
-            .and_then(|v| v.parse::<u32>().ok())
+        // 【性能 2026-10-26 审计】env OnceLock 化（同上）。
+        static STABLE_ENV: std::sync::OnceLock<Option<u32>> = std::sync::OnceLock::new();
+        let stable_mode = STABLE_ENV
+            .get_or_init(|| {
+                std::env::var("HUFU_EARLY_STABLE")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok())
+            })
+            .clone()
             .unwrap_or(0);
         let mut stable = match stable_mode {
             1 => session
@@ -3561,10 +3893,38 @@ impl Engine {
         let fix1_on = !fix1_env && self.config.sentence.early_diverg_guard1;
         let min_delta_guard = if fix1_on { 1 } else { 2 };
         if diverg_guard && !line_end && delta.chars().count() >= min_delta_guard {
-            let diverg_gap = std::env::var("HUFU_EARLY_DIVERG_GAP")
-                .ok()
-                .and_then(|v| v.parse::<f64>().ok())
+            // 【性能 2026-10-26 审计】gap/tail 的 env 覆盖 OnceLock 化（bench
+            // 进程内不变），config 回落逐键直读不变。
+            static GAP_ENV: std::sync::OnceLock<Option<f64>> = std::sync::OnceLock::new();
+            let diverg_gap = GAP_ENV
+                .get_or_init(|| {
+                    std::env::var("HUFU_EARLY_DIVERG_GAP")
+                        .ok()
+                        .and_then(|v| v.parse::<f64>().ok())
+                })
+                .clone()
                 .unwrap_or(self.config.sentence.early_diverg_gap);
+            // 【句尾严格护栏 定版 2026-10-22】剩余码 <= tail 时保护圈宽度
+            // 回到 8.0（句尾无后续证据可验证，判断容错低）；句中沿用配置
+            // gap（可放宽）。tail 取 config sentence.early_diverg_tail，
+            // HUFU_EARLY_DIVERG_TAIL 环境变量优先（bench A/B 用）。
+            static TAIL_ENV: std::sync::OnceLock<Option<usize>> = std::sync::OnceLock::new();
+            let tail = TAIL_ENV
+                .get_or_init(|| {
+                    std::env::var("HUFU_EARLY_DIVERG_TAIL")
+                        .ok()
+                        .and_then(|v| v.parse::<usize>().ok())
+                })
+                .clone()
+                .unwrap_or(self.config.sentence.early_diverg_tail);
+            let diverg_gap = if tail > 0
+                && session.raw.chars().count() <= tail
+                && diverg_gap < 8.0
+            {
+                8.0
+            } else {
+                diverg_gap
+            };
             let leader_conf = cands
                 .iter()
                 .map(|h| h.confidence)
@@ -3643,6 +4003,35 @@ impl Engine {
                 }
                 raw_at < consumed // 分歧起点将被吞掉 → 活候选被毁
             });
+            // [DIAG-GV] 护栏诊断：记录本次判定里"跨度内竞争候选"的最小分差
+            // 【性能 2026-10-26 审计】开关 OnceLock 化——护栏每次判定都跑，
+            // 原实现每键裸查一次环境变量。
+            static GV_LOG_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+            if *GV_LOG_ENV.get_or_init(|| {
+                std::env::var("HUFU_GUARD_LOG").map(|v| v == "1").unwrap_or(false)
+            }) {
+                let mut min_cg = f64::INFINITY;
+                for h in cands.iter() {
+                    let cg = full_leader_conf - h.confidence;
+                    if cg > diverg_gap { continue; }
+                    if delta.chars().count() < 2 && h.partial { continue; }
+                    let hc: Vec<char> = h.text.chars().collect();
+                    if hc.len() <= stable_chars.len() { continue; }
+                    if hc[..stable_chars.len()] == stable_chars[..] { continue; }
+                    let mut di = committed_n;
+                    while di < stable_chars.len() && hc[di] == stable_chars[di] { di += 1; }
+                    if di >= stable_chars.len() { continue; }
+                    let mut raw_at = committed_raw_len;
+                    for (cc, re) in &h.word_ends {
+                        if *cc <= di && *re > raw_at { raw_at = *re; }
+                    }
+                    if raw_at < consumed && cg < min_cg { min_cg = cg; }
+                }
+                eprintln!("[GV] cg={:.4} gap={:.2} consumed={} rawlen={} contested={} dlen={} delta={} stable={}",
+                    if min_cg.is_finite() { min_cg } else { -1.0 },
+                    diverg_gap, consumed, session.raw.chars().count(),
+                    contested, delta.chars().count(), delta, stable);
+            }
             if contested {
                 if ec_dbg {
                     eprintln!(
@@ -3691,6 +4080,27 @@ impl Engine {
 
     fn select_first(&mut self, session: &mut Session) -> KeyOutcome {
         if !session.candidates.is_empty() {
+            // 【两段式提交门控 2026-10-28】空格顶首选 = 最终落屏，只认
+            // 全量档：整句域且未翻页/未方向键选中时，先经 decode_rich_full
+            // 强制全量（结果入缓存，refresh 走 cache.last 命中拿到全量
+            // 候选）再提交。未截断时门控零成本（缓存直接复用）；截断/
+            // 即时档压束时在此兜底换全量。翻页/方向键选中的非首选保持
+            // 所见即所得——不刷新，避免换序导致提交非所见项。
+            if session.selected == 0
+                && session.page == 0
+                && (!session.committed_raw.is_empty()
+                    || session.raw.chars().count() > self.config.input.max_code_length)
+            {
+                let full_raw = format!("{}{}", session.committed_raw, session.raw);
+                let gated = self
+                    .sentence
+                    .as_ref()
+                    .and_then(|dec| dec.decode_rich_full(&full_raw))
+                    .is_some();
+                if gated {
+                    self.refresh_candidates(session);
+                }
+            }
             let idx = session
                 .selected
                 .min(session.candidates.len().saturating_sub(1));
@@ -3732,9 +4142,18 @@ impl Engine {
             if let Some(cand) = session.candidates.first().cloned() {
                 // 【{撤回} 2026-11】断供兜底首选也走 pair 解析（{撤回}=
                 // 空文本+回删），功能词与 resolve_dynamic 同口径。
-                let (mut text, back, _) = self.resolve_dyn_pair(&cand.commit_text().to_string());
+                let (mut text, back, did) = self.resolve_dyn_pair(&cand.commit_text().to_string());
                 if text.starts_with('{') {
                     text = self.resolve_dynamic(&text);
+                }
+                // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                // 输入插进文档。两种都比「无反应」更糟。
+                if !did {
+                    return KeyOutcome::consumed(self.state(session));
                 }
                 session.clear();
                 let mut o = KeyOutcome::commit(text, self.state(session));
@@ -3762,6 +4181,10 @@ impl Engine {
         flash: bool,
         no_learn: bool,
     ) -> KeyOutcome {
+        // 【T2-5b/T3-b 2026-11-07】选词入口与键入口同口径：先应用在途
+        // 后台切方案，再令 display_raw 缓存代际失效（选词可带动学习）。
+        self.apply_pending_schema_switch(session);
+        self.cand_ver += 1;
         let page_size = self.config.candidates.page_size.max(1);
         let start = session.page * page_size;
         let abs = start + idx;
@@ -3771,9 +4194,18 @@ impl Engine {
                 self.sound_hint = Some("select");
                 // 【{撤回} 2026-11】功能词选中走 pair 解析（{撤回} =
                 // 空提交+回删），其余同 resolve_dynamic。
-                let (mut text, back, _) = self.resolve_dyn_pair(&cand.commit_text().to_string());
+                let (mut text, back, did) = self.resolve_dyn_pair(&cand.commit_text().to_string());
                 if text.starts_with('{') {
                     text = self.resolve_dynamic(&text);
+                }
+                // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                // 输入插进文档。两种都比「无反应」更糟。
+                if !did {
+                    return KeyOutcome::consumed(self.state(session));
                 }
                 if !flash {
                     session.clear();
@@ -3813,9 +4245,18 @@ impl Engine {
             }
             // 【{撤回} 2026-11】功能词选中走 pair 解析（{撤回} =
             // 空提交+回删），其余同 resolve_dynamic。
-            let (mut text, back, _) = self.resolve_dyn_pair(&cand.commit_text().to_string());
+            let (mut text, back, did) = self.resolve_dyn_pair(&cand.commit_text().to_string());
             if text.starts_with('{') {
                 text = self.resolve_dynamic(&text);
+            }
+            // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+            // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+            // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+            // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+            // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+            // 输入插进文档。两种都比「无反应」更糟。
+            if !did {
+                return KeyOutcome::consumed(self.state(session));
             }
             if !flash {
                 session.clear();
@@ -3839,7 +4280,7 @@ impl Engine {
     }
 
     /// ↑↓ 高亮移动（Rime 悬浮窗选重）：逐候选移动、跨页跟随；浏览即暂停提前上屏。
-    fn on_updown(&mut self, session: &mut Session, dir: i32) -> KeyOutcome {
+    fn on_updown(&mut self, session: &mut Session, dir: i32, wrap: bool) -> KeyOutcome {
         if session.raw.is_empty() {
             return KeyOutcome::passthrough();
         }
@@ -3852,6 +4293,20 @@ impl Engine {
         session.early_history.clear();
         let len = session.candidates.len();
         let cur = session.selected.min(len - 1);
+        // 【Tab 循环·限本页 2026-10-21 用户拍板】wrap=true 时只在**当前页
+        // 显示出来的候选**里循环：用户设了每页 2 个、该码其实有 3 个候选，
+        // Tab 必须 0↔1 循环、绝不能摸到没显示的第 3 个（越界会让高亮跑到
+        // 屏外/看不见的候选上）。页不变，只在本页内取模。
+        let page_size = self.config.candidates.page_size.max(1);
+        if wrap {
+            // 【Tab 循环·限本页 2026-10-21 用户拍板】只在**当前页显示出来的
+            // 候选**里循环：用户设了每页 2 个、该码其实有 3 个候选，Tab 必须
+            // 0↔1 循环、绝不能摸到没显示的第 3 个（越界会让高亮跑到看不见的
+            // 候选上）。页不变，只在本页内取模。
+            session.selected = tab_wrap_selected(session.page, page_size, len, cur, dir);
+            self.sound_hint = Some("page");
+            return KeyOutcome::consumed(self.state(session));
+        }
         let next = if dir < 0 {
             cur.saturating_sub(1)
         } else {
@@ -3861,8 +4316,7 @@ impl Engine {
             return KeyOutcome::consumed(self.state(session));
         }
         session.selected = next;
-        // 跨页跟随高亮
-        let page_size = self.config.candidates.page_size.max(1);
+        // 跨页跟随高亮（page_size 已在上面取过，复用避免重复读配置）
         session.page = next / page_size;
         self.sound_hint = Some("page");
         KeyOutcome::consumed(self.state(session))
@@ -3941,15 +4395,24 @@ impl Engine {
                     Some(cand) => {
                         // 【{撤回} 2026-11】反查选重也走 pair 解析（防御：
                         // 反查表一般无功能词，统一口径无行为差异）。
-                        let (mut text, back, _) =
+                        let (mut text, back, did) =
                             self.resolve_dyn_pair(&cand.commit_text().to_string());
                         if text.starts_with('{') {
                             text = self.resolve_dynamic(&text);
                         }
+                        // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                        // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                        // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                        // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                        // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                        // 输入插进文档。两种都比「无反应」更糟。
+                        if !did {
+                            return KeyOutcome::consumed(self.state(session));
+                        }
                         session.clear();
                         let mut o = KeyOutcome::commit(text, self.state(session));
                         o.back = back;
-                        o
+                        o.with_selection(n as u8)
                     }
                     None => KeyOutcome::consumed(self.state(session)),
                 }
@@ -3986,15 +4449,24 @@ impl Engine {
                 match pick {
                     Some(cand) => {
                         // 【{撤回} 2026-11】同上：pair 解析统一口径。
-                        let (mut text, back, _) =
+                        let (mut text, back, did) =
                             self.resolve_dyn_pair(&cand.commit_text().to_string());
                         if text.starts_with('{') {
                             text = self.resolve_dynamic(&text);
                         }
+                        // 【P2-3·lead review 2026-11】无对象功能词在正常链路上已被显示层
+                        // 剔除（refresh_candidates 同步过滤），这里只是防御分支：**保持吞键的
+                        // no-op**——不置空提交、不清屏、不 passthrough。交还按键在这里是错的：
+                        // 组段态 TestDown 已预吞（dispatch: composing => true），信任 TestDown 的
+                        // 宿主（CUAS/PS 桥接）会直接把键丢掉；不信任的宿主则会把空格/数字当普通
+                        // 输入插进文档。两种都比「无反应」更糟。
+                        if !did {
+                            return KeyOutcome::consumed(self.state(session));
+                        }
                         session.clear();
                         let mut o = KeyOutcome::commit(text, self.state(session));
                         o.back = back;
-                        o
+                        o.with_selection(c.to_digit(10).unwrap_or(0) as u8)
                     }
                     None => KeyOutcome::consumed(self.state(session)),
                 }
@@ -4084,13 +4556,15 @@ impl Engine {
     /// pos 以该码**完整候选列表** 1 基度量（超出→末尾，apply 口径）；
     /// 覆盖该词既有置顶/删除行（同码同词只留最新操作）。与
     /// op_pin_candidate 同框架：源白名单 + 延迟重载 + 组段保留。
-    pub fn op_place_candidate(&mut self, session: &mut Session, idx: usize, pos: usize) -> KeyOutcome {
+    pub fn op_place_candidate(&mut self, session: &mut Session, idx: usize, pos: usize,
+    ) -> KeyOutcome {
         let start = session.page * self.config.candidates.page_size.max(1);
         self.op_place_candidate_abs(session, start + idx, pos)
     }
 
     /// 【右键菜单·全列表口径】同 op_place_candidate，idx=完整列表绝对下标。
-    pub fn op_place_candidate_abs(&mut self, session: &mut Session, abs: usize, pos: usize) -> KeyOutcome {
+    pub fn op_place_candidate_abs(&mut self, session: &mut Session, abs: usize, pos: usize,
+    ) -> KeyOutcome {
         let pick = session.candidates.get(abs).cloned();
         let Some(cand) = pick else {
             return KeyOutcome::consumed(self.state(session));
@@ -4154,6 +4628,8 @@ impl Engine {
     /// 按 code+word 置顶（内存 + 追加日志）。
     pub fn adjust_pin(&mut self, code: &str, word: &str) {
         self.schema.adjust.pin(code, word);
+        // 【T3-b 2026-11-07】调整数据变更——display_raw 缓存代际失效
+        self.cand_ver += 1;
         self.append_adjust_log("{置顶}", code, word, None);
     }
 
@@ -4205,7 +4681,8 @@ impl Engine {
             return false;
         }
         for (code, old, pos) in wrong {
-            let Some(newc) = Self::circled_char(pos) else { continue };
+            let Some(newc) = Self::circled_char(pos) else { continue;
+            };
             let new_word = newc.to_string();
             // 删旧号（含旧 pN 行）+ 加新号到当前位
             self.schema.adjust.remove(&code, &old);
@@ -4213,6 +4690,8 @@ impl Engine {
             self.schema.adjust.add_at(&code, &new_word, Some(pos));
             self.append_adjust_log("{添加}", &code, &new_word, Some(pos));
         }
+        // 【T3-b 2026-11-07】调整数据变更——display_raw 缓存代际失效
+        self.cand_ver += 1;
         self.pending_user_reload = true;
         true
     }
@@ -4220,7 +4699,9 @@ impl Engine {
     /// 调频 op 收尾公共段：重排后先补占位符变号（有变 → 再刷新一次），
     /// 保证返回给 DLL 的 state 里 ③ 已是 ④。
     fn reorder_epilogue(&mut self, session: &mut Session) -> KeyOutcome {
-        if self.renumber_placeholders(session) {
+        // 【通配候选删词 2026-10-26】通配列表横跨多码：占位符按列表位
+        // 跟号会把别的码的 ① 改成 ②（跨码污染）——通配态跳过。
+        if !self.wildcard_session(session) && self.renumber_placeholders(session) {
             let keep_raw = session.raw.clone();
             session.clear();
             session.raw = keep_raw;
@@ -4232,6 +4713,8 @@ impl Engine {
     /// 按 code+word 软删（内存 + 追加日志）。
     pub fn adjust_hide(&mut self, code: &str, word: &str) {
         self.schema.adjust.remove(code, word);
+        // 【T3-b 2026-11-07】调整数据变更——display_raw 缓存代际失效
+        self.cand_ver += 1;
         self.append_adjust_log("{删除}", code, word, None);
     }
 
@@ -4239,6 +4722,8 @@ impl Engine {
     /// 追加日志 {添加}pN——同码同词旧行先清=覆盖置顶/删除，最新操作赢）。
     pub fn adjust_place(&mut self, code: &str, word: &str, pos: usize) {
         self.schema.adjust.add_at(code, word, Some(pos));
+        // 【T3-b 2026-11-07】调整数据变更——display_raw 缓存代际失效
+        self.cand_ver += 1;
         self.append_adjust_log("{添加}", code, word, Some(pos));
     }
 
@@ -4329,6 +4814,8 @@ impl Engine {
         }
         self.schema.adjust.set_order(code, &words);
         self.rewrite_order_file(code, &words);
+        // 【T3-b 2026-11-07】调整数据变更——display_raw 缓存代际失效
+        self.cand_ver += 1;
         self.pending_user_reload = true;
     }
 
@@ -4484,23 +4971,35 @@ impl Engine {
     /// emoji 一条独立候选**依次追加（1选「手机」2选「📱」3选「📲」
     /// 4选「📱」——表内顺序与重复都保留）。
     fn apply_opencc(&mut self, session: &mut Session) {
-        let cfg = self.config.opencc.clone();
-        if !cfg.enabled && !cfg.emoji {
+        // 【性能 2026-10-26 审计】先判开关再 clone——两开关都关（默认态）
+        // 不再白付一次配置结构克隆。
+        if !self.config.opencc.enabled && !self.config.opencc.emoji {
             return;
         }
-        if cfg.enabled && !self.opencc_loaded {
+        let cfg = self.config.opencc.clone();
+        // 【方向切换重载 2026-11】表按方向装载（ST/TS 是不同文件）：方向
+        // 在运行期可被设置页/方案热切改动，旧实现 opencc_loaded 一次定型
+        // → 换方向后仍拿旧表当新方向用。装载门改为 (loaded, dir) 双条件，
+        // 方向一变即按新方向重载。
+        if cfg.enabled && (!self.opencc_loaded || self.opencc_dir != Some(cfg.to_traditional)) {
             let dir = self.data_dir.join("转换词典");
             // 本数据集只有台版单字表 STCharacters_Tu（无标准 STCharacters，缺文件自动跳过）
             let t = if cfg.to_traditional {
                 hufu_dict::OpenCc::load_dir(
                     &dir,
-                    &["STPhrases", "STCharacters", "STCharacters_Tu"],
-                )
+                    &["STPhrases", "STCharacters", "STCharacters_Tu"])
             } else {
                 hufu_dict::OpenCc::load_dir(&dir, &["TSPhrases", "TSCharacters"])
             };
+            // 【缺表静默不转换 2026-11】转换词典目录缺该方向的表（精简
+            // 安装/发行包只带 ST 表时 t2s 无数据）：保持原字、只记一条
+            // 诊断日志，不 panic、不弹错。
+            if t.is_empty() {
+                self.log_opencc_missing(cfg.to_traditional);
+            }
             self.opencc = if t.is_empty() { None } else { Some(t) };
             self.opencc_loaded = true;
+            self.opencc_dir = Some(cfg.to_traditional);
         }
         if cfg.emoji && !self.opencc_emoji_loaded {
             let dir = self.data_dir.join("转换词典");
@@ -4516,20 +5015,22 @@ impl Engine {
         // 不动：无简繁之分的字（中/你）保持原样原位（「中」仍是首选
         // 「中」，不会冒出「哪個」压顶；此前「置顶追加变体」被用户否决：
         // d 键首选变「哪個」）。
-        // 注：应用门维持旧口径 enabled+to_traditional（t2s 方向只装表
-        // 不应用——历史现状，本次解耦不动它）。
-        if cfg.enabled && cfg.to_traditional {
+        // 注：应用门按**方向**生效（2026-11 修）——enabled 即应用，方向由
+        // opencc 表自身决定（简→繁 ST 表 / 繁→简 TS 表）。旧实现硬绑
+        // to_traditional：t2s 只装表不应用。整句路径（整句解码候选/整句
+        // 短语合并/整句模式提前上屏）不调用本函数，故整句保持不转换
+        //（用户拍板的设计，见 refresh_candidates 各 return 处注释）。
+        if cfg.enabled {
             if let Some(t) = &self.opencc {
-                // 【一简多繁 2026-10-17 用户需求】单字候选全变体展开：
-                // 简体「发」在繁体有 髮（头发）/發（发财）等多字形——单
-                // 字候选时表内全部繁体变体按表序逐个成候选（發、髮 都
-                // 显示、都可选）；多字候选仍走单条转换（词组表消歧：
-                // 头发→頭髮、发财→發財，不会串字）。重建而非原地改：
-                // 展开是一变多，iter_mut 装不下。
+                // 【一简多繁 2026-10-17 用户需求】单字候选全变体展开仅
+                // 简→繁方向有意义（简体「发」在繁体有 髮/發 多形）；繁→简
+                // 是收敛方向（多繁归一见词表），不做一变多展开。
+                let expand_variants = cfg.to_traditional;
+                // 重建而非原地改：展开是一变多，iter_mut 装不下。
                 let mut out: Vec<Candidate> = Vec::with_capacity(session.candidates.len() + 4);
                 for cand in session.candidates.iter() {
                     // 【功能词豁免 2026-11】{繁简}/{撤回}/{加词} 等功能词
-                    // 不做简→繁转换：转换后 tag 变形（{繁简}→{繁簡}），
+                    // 不做繁简转换：转换后 tag 变形（{繁简}→{繁簡}），
                     // 提交解析 tag=="繁简" 判否 → 繁体态下开关再也切不回
                     //（用户实锤：{繁简} 写进主码表，打编码上屏成 {繁簡}
                     // 字面）。花括号命名空间归功能词语法，普通词不受影响。
@@ -4542,7 +5043,7 @@ impl Engine {
                     }
                     // 单字且表内多目标 → 逐变体展开（表序；含表内原字，
                     // 如 后→[後,后]——「后」在繁体 皇后 义仍用，照显）
-                    if cand.text.chars().count() == 1 {
+                    if expand_variants && cand.text.chars().count() == 1 {
                         if let Some(vs) = t.char_variants(cand.text.as_str()) {
                             if vs.len() > 1 {
                                 for v in vs {
@@ -4586,6 +5087,29 @@ impl Engine {
             }
         }
         session.candidates.append(&mut variants);
+    }
+
+    /// 【缺表静默 2026-11】转换词典目录缺该方向的表（精简安装/发行包只
+    /// 带 ST 表时 t2s 无数据）：只记一条诊断日志（数据目录 diag/opencc.log），
+    /// 调用方保持原字不转换——不 panic、不弹错、不影响打字。
+    fn log_opencc_missing(&self, to_traditional: bool) {
+        Self::log_opencc_missing_at(&self.data_dir, to_traditional);
+    }
+
+    fn log_opencc_missing_at(data_dir: &Path, to_traditional: bool) {
+        use std::io::Write;
+        let dir = crate::diag_dir(data_dir);
+        let _ = std::fs::create_dir_all(&dir);
+        let (need, way) = if to_traditional {
+            ("STPhrases/STCharacters", "简→繁")
+        } else {
+            ("TSPhrases/TSCharacters", "繁→简")
+        };
+        let _ = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("opencc.log"))
+            .and_then(|mut f| writeln!(f, "转换词典缺 {need} 表（方向 {way}）：保持原字不转换"));
     }
 
     /// 用户学习：自动调频 + 可选调整日志（user-adjust.log，log_adjust=true 时记录）。
@@ -4648,22 +5172,28 @@ impl Engine {
     }
 
     /// 【{撤回} 2026-11】功能词提交解析：返回 (提交文本, 回删字符数,
-    /// 是否生效撤回)。{撤回} → (空文本, 历史栈顶字符数, true) 并弹出
-    /// 该条消耗掉——之后的 {重复上屏} 回放的是更早一条，被删文字不再
-    /// 可回放。历史空/超长条装不下时跳过弹更早（连续 {撤回} 撤到底）。
+    /// **是否动作生效 did**)。{撤回} → (空文本, 历史栈顶字符数, true)
+    /// 并弹出该条消耗掉——之后的 {重复上屏} 回放的是更早一条，被删文字
+    /// 不再可回放。历史空/超长条装不下时跳过弹更早（连续 {撤回} 撤到底）。
     /// 其他功能词与 resolve_dynamic 同口径。
     /// 【{繁简} 2026-11】功能词提交解析：翻转「简繁转换」开关
     ///（config.opencc.enabled——与自定义键 s2t 绑定同一开关，同一
     /// 落盘管线 pending_config_save）。打一次切繁体、再打切回简体；
-    /// 空提交（无文本无回删，纯开关动作）。用户把 {繁简} 写进码表/
-    /// 快符即可（默认快符 zfj）。
+    /// 空提交（无文本无回删，纯开关动作 → did=true，键照常吞掉）。
+    /// 用户把 {繁简} 写进码表/快符即可（默认快符 zfj）。
+    /// 【无对象不吞键 2026-11 / P2-3】did=false 的唯一含义 =「本次解析
+    /// 无任何动作」：{撤回} 无历史、{重复上屏}/{重复上屏N} 无历史或
+    /// 越界（resolve_dynamic 展开为空串）。调用方见 did=false 时**不得**
+    /// 提交空串把键吞掉，应把键交还宿主（KeyOutcome::passthrough）或
+    /// 放弃该分支（keymap 返回 None）；见各调用点注释。
     fn resolve_dyn_pair(&mut self, text: &str) -> (String, u8, bool) {
         if text.starts_with('{') && text.ends_with('}') && text.len() >= 3 {
             let tag = &text[1..text.len() - 1];
             if tag == "繁简" {
                 self.config.opencc.enabled = !self.config.opencc.enabled;
                 self.pending_config_save = true;
-                return (String::new(), 0, false);
+                // 纯开关动作：键必须被吞（did=true），但不产生上屏文本。
+                return (String::new(), 0, true);
             }
             if tag == "emoji注解" {
                 // 【{emoji注解} 2026-10-17 用户需求】与 {繁简} 同构：翻转
@@ -4674,7 +5204,7 @@ impl Engine {
                 // 导致开关失效——{繁简} 同款坑，防御已就位）。
                 self.config.opencc.emoji = !self.config.opencc.emoji;
                 self.pending_config_save = true;
-                return (String::new(), 0, false);
+                return (String::new(), 0, true);
             }
             if tag == "撤回" {
                 while let Some(front) = self.commit_history.front().cloned() {
@@ -4690,11 +5220,16 @@ impl Engine {
                         self.commit_history.front().cloned().unwrap_or_default();
                     return (String::new(), cnt as u8, true);
                 }
-                // 历史空：无作为（吞键，不上屏不回删）
+                // 历史空：无对象、无动作（did=false）——调用方交还按键，
+                // 不再「提交空串 + consumed」静默吞键（P2-3）。
                 return (String::new(), 0, false);
             }
         }
-        (self.resolve_dynamic(text), 0, false)
+        let t = self.resolve_dynamic(text);
+        // 【无对象 2026-11】{重复上屏}/{重复上屏N} 无历史或越界时
+        // resolve_dynamic 展开为空串 → did=false（同上，交还按键）。
+        let did = !t.is_empty();
+        (t, 0, did)
     }
 
     /// 【{撤回} 2026-11】标点顶字路径的收口 pair 解析：候选文本 →
@@ -4723,6 +5258,9 @@ impl Engine {
             && cand.code.chars().count() <= 16;
         if learnable && self.config.user.auto_frequency {
             self.schema.user_dict.add_word(&cand.code, &cand.text);
+            // 【T3-b 2026-11-07】用户词变更（候选序可变）——display_raw
+            // 缓存代际失效。
+            self.cand_ver += 1;
             // 【三十六修】同步登记会话学习（reload_user_data 重建后回放，
             // 见 Engine::session_learned 注释）。
             *self
@@ -4742,37 +5280,34 @@ impl Engine {
                 "{secs}\t{}\t{}\t{:?}\n",
                 cand.code, cand.text, cand.source
             );
-            // 【修复标签 2026-09-11】原因 → 每次学习即开文件逐行追加，
-            // 连续打字下每词触发一次磁盘 IO。手段 → 行入内存缓冲累积 +
-            // 脏标记，节流条件（距上次落盘 ≥5s 且变更 ≥8 条，见
-            // learn_log_flush）满足才真正写盘；不足部分由 process_key
-            // 出口的会话断段强制 flush 兜底，行序与逐条写一致。
-            self.learn_log_pending.push(line);
-            self.learn_log_flush(false);
+            // 【T2-6 2026-11-07】行入异步通道（专用写线程批量落盘），
+            // 格式与行序不变；旧「内存缓冲+5s/8 条节流+键线程 flush」
+            // 随异步化退役——磁盘 IO 彻底离开按键线程，落盘行序仍与
+            // 逐条写完全一致。
+            self.learn_log_send(line);
         }
     }
 
-    /// 【修复标签 2026-09-11】user-adjust.log 防抖落盘。原因 → learn 每
-    /// 次调整即写盘。手段 → force=true 无条件写（会话断段兜底）；否则
-    /// 节流——距上次落盘 <5s 或变更 <8 条时跳过。缓冲为空时 no-op。
-    fn learn_log_flush(&mut self, force: bool) {
-        if self.learn_log_pending.is_empty() {
-            return;
+    /// 【T2-6 2026-11-07】learn 日志行入异步通道；写线程懒起（首条时
+    /// 建，log_adjust 关/从不学习零线程开销）。通道满（1024）或写线程
+    /// 已亡：丢弃并计数——学习日志尽力而为，不阻塞按键线程。
+    fn learn_log_send(&mut self, line: String) {
+        if self.learn_log_tx.is_none() {
+            let (tx, rx) = std::sync::mpsc::sync_channel(LEARN_LOG_CHANNEL_CAP);
+            let dropped = std::sync::Arc::clone(&self.learn_log_dropped);
+            let path = self.data_dir.join("user-adjust.log");
+            self.learn_log_worker =
+                Some(std::thread::spawn(move || {
+                learn_log_writer(rx, path, dropped)
+            }));
+            self.learn_log_tx = Some(tx);
         }
-        if !force
-            && (self.learn_log_last_flush.elapsed().as_secs() < 5
-                || self.learn_log_pending.len() < 8)
-        {
-            return;
+        if let Some(tx) = &self.learn_log_tx {
+            if tx.try_send(line).is_err() {
+                self.learn_log_dropped
+                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            }
         }
-        use std::io::Write;
-        let buf: String = std::mem::take(&mut self.learn_log_pending).concat();
-        let _ = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.data_dir.join("user-adjust.log"))
-            .and_then(|mut f| f.write_all(buf.as_bytes()));
-        self.learn_log_last_flush = std::time::Instant::now();
     }
 
     /// 重建候选列表（含整句模式切换）。
@@ -4781,15 +5316,13 @@ impl Engine {
     /// 无整句候选或候选不足 2 时返回 None。
     pub fn rerank_request(
         &self,
-        session: &Session,
-    ) -> Option<(String, String, Vec<String>)> {
+        session: &Session) -> Option<(String, String, Vec<String>)> {
         if !self.config.sentence.rerank.enabled {
             return None;
         }
         if session.raw.is_empty() {
             return None;
         }
-        let key = format!("{}{}", session.committed_raw, session.raw);
         let top = self.config.sentence.rerank.top_k.max(2);
         let texts: Vec<String> = session
             .candidates
@@ -4807,12 +5340,24 @@ impl Engine {
         // 但 ctx="。" 时模型获得「新句开始」信号，判序大幅正确——
         // 实测 agkadklecbsy：阖口而不言 -28.26 vs 痔问而不言 -40.26
         // （ngram 字模型把高频字病句排成语前面，句首用户实测投诉位）。
+        let ctx = Self::rerank_context(session);
+        Some((self.rerank_key(session, &ctx), ctx, texts))
+    }
+
+    fn rerank_context(session: &Session) -> String {
         let mut ctx = session.tail_context.clone();
         ctx.push_str(&session.committed_text);
-        if ctx.trim().is_empty() {
-            ctx = "。".to_string();
-        }
-        Some((key, ctx, texts))
+        if ctx.trim().is_empty() { "。".into() } else { ctx }
+    }
+
+    /// 长度前缀使任意编码、路径和前文都无法拼接碰撞。key 对 server
+    /// 是不透明标识；解码仍使用真实 full raw。候选重建/提交门控保持
+    /// 同 key，前文、已提交边界或方案/模型变化才失效。
+    fn rerank_key(&self, session: &Session, ctx: &str) -> String {
+        let schema = self.schema.dir.to_string_lossy();
+        format!("{}|{}:{}{}:{}{}:{}{}:{}", self.rerank_generation,
+            schema.len(), schema, session.committed_raw.len(), session.committed_raw,
+            session.raw.len(), session.raw, ctx.len(), ctx)
     }
 
     /// 轮询读入口：先应用已到达的重排缓存（无按键副作用）再取 state——
@@ -4822,17 +5367,12 @@ impl Engine {
     }
 
     /// 应用神经重排缓存：同 key 时按缓存顺序重排 Sentence 类候选（稳定，缺席者保持相对顺序靠后）。
-    fn apply_rerank(&self, session: &mut Session) {        if session.candidates.is_empty() {
+    fn apply_rerank(&self, session: &mut Session) {
+        if !self.config.sentence.rerank.enabled || session.candidates.is_empty() {
             return;
         }
-        let cache = match self.rerank_cache.lock() {
-            Ok(c) => c,
-            Err(_) => return,
-        };
-        if cache.is_empty() {
-            return;
-        }
-        let key = format!("{}{}", session.committed_raw, session.raw);
+        let raw = format!("{}{}", session.committed_raw, session.raw);
+        let key = self.rerank_key(session, &Self::rerank_context(session));
         // 【同 key 幂等 2026-09-08】DLL poll 每 40ms 的 state op 都进
         // 这里——同 key 重复执行会反复做 decode_rich（depth_map 的
         // 全量 beam 解码，锁内）——停顿期 40ms 一次重算同一结果。
@@ -4840,8 +5380,21 @@ impl Engine {
         if session.rerank_applied_key == key {
             return;
         }
-        let Some(order) = cache.get(&key) else {
-            return;
+        // 【锁域收窄 2026-10-26 审计】缓存锁只保 fetch：原实现持锁贯穿
+        // 全函数（含下方 decode_rich 全量 beam，毫秒级）——server 重排
+        // 线程写同一缓存时会被键线程的长解码反向阻塞。order 克隆（几条
+        // 字符串）后立即放锁。
+        let order: Vec<String> = {
+            let Ok(cache) = self.rerank_cache.lock() else {
+                return;
+            };
+            if cache.is_empty() {
+                return;
+            }
+            match cache.get(&key) {
+                Some(o) => o.clone(),
+                None => return,
+            }
         };
         // 缓存命中即标记（同 key 同 order 的重排结果确定——即使本次
         // 无需换序，后续 poll 也不必重做 decode_rich）
@@ -4875,7 +5428,7 @@ impl Engine {
             .sentence
             .as_ref()
             .map(|dec| {
-                dec.decode_rich(&key)
+                dec.decode_rich(&raw)
                     .hits
                     .iter()
                     .map(|h| {
@@ -5021,6 +5574,16 @@ impl Engine {
             && self.config.input.wildcard_char != self.config.reverse.prefix
     }
 
+    /// 【通配候选删词 2026-10-26】会话是否处于通配查询态（特性可用且
+    /// raw 含通配字符）。通配候选列表**横跨多个编码**——按「列表=单码
+    /// 候选」假设的整组落盘（adjust_set_order 整套 pN / 占位符跟号）
+    /// 在通配态会把跨码词写成单码清单（垃圾行）。cand_menu/cand_swap/
+    /// reorder_epilogue 据此跳过整组落盘；逐 (码,词) 的 {删除}/{置顶}
+    /// 不受影响——通配候选删词/置顶的正路（写真实码，原始码表不动）。
+    pub fn wildcard_session(&self, session: &Session) -> bool {
+        self.wildcard_active() && session.raw.contains(self.config.input.wildcard_char)
+    }
+
     /// 【编码通配符】通配查询候选：等长匹配的全部词条，按码表行序
     /// 聚合（每个命中码取 schema.candidates——用户调频/置顶/删词等
     /// 调整照常生效）；注释位 = 该词条的完整编码（搜索语义下编码
@@ -5052,10 +5615,39 @@ impl Engine {
         out
     }
 
+    /// 重建候选（各路径产出）→ 剔除显示层不可见的功能词候选。
+    /// 【P2-3 2026-11 显示层过滤（lead review 版）】无对象功能词
+    ///（{重复上屏} 无历史、{撤回} 无历史、{重复上屏N} 越界）在
+    /// display_candidate 返回 None = 用户看不到；旧实现只在显示层过滤，
+    /// 引擎 session.candidates 仍留着它们 → 空格/数字按**显示序号**会
+    /// 选中隐藏项：提交空串（按了没反应）或索引错位选到别的词。
+    /// 这里同步剔除，让「引擎候选表」与「屏幕候选表」一一对应。
     fn refresh_candidates(&mut self, session: &mut Session) {
+        self.refresh_candidates_inner(session);
+        // 零开销门：常规码表候选不含 `{`，直接跳过（避免每键全量 clone）。
+        if session
+            .candidates
+            .iter()
+            .any(|c| c.text.starts_with('{') && c.text.ends_with('}'))
+        {
+            session
+                .candidates
+                .retain(|c| self.display_candidate(c).is_some());
+        }
+    }
+
+    fn refresh_candidates_inner(&mut self, session: &mut Session) {
         session.candidates.clear();
         session.page = 0;
         session.selected = 0;
+        // 【重排×同 key 重建 2026-10-29】清空候选 = 「重排已应用」状态随
+        // 之失效。两段式提交门控（select_first → decode_rich_full）全量
+        // 重解后同 key 重建列表，若保留旧 rerank_applied_key，apply_
+        // rerank 的幂等闸会跳过缓存序重放——空格提交退回 ngram 序
+        //（用户实锤 v1.9.4「重排只在候选生效，空格落盘还是之前的」）。
+        // 轮询路径（refresh_rerank→apply_rerank，无重建）不受影响，
+        // 幂等闸的省 decode_rich 收益保留。
+        session.rerank_applied_key.clear();
         if session.raw.is_empty() {
             return;
         }
@@ -5065,6 +5657,9 @@ impl Engine {
         if session.mode == InputMode::Reverse {
             self.ensure_reverse();
             session.candidates = self.reverse_candidates(&session.raw);
+            // 【简繁收口 2026-11】反查候选是给人看/要上屏的**词文本**，
+            // 与码表候选同口径转换（非整句路径，不属于「整句不转换」）。
+            self.apply_opencc(session);
             return;
         }
 
@@ -5087,10 +5682,16 @@ impl Engine {
                 .map(|e| self.entry_to_candidate(e))
                 .collect();
             if self.config.input.semicolon_guide || cands.is_empty() {
-                cands.push(Candidate::new("：".to_string(), ";".to_string(), CandidateKind::Symbol));
-                cands.push(Candidate::new("；".to_string(), ";".to_string(), CandidateKind::Symbol));
+                cands.push(Candidate::new("：".to_string(), ";".to_string(), CandidateKind::Symbol,
+                ));
+                cands.push(Candidate::new("；".to_string(), ";".to_string(), CandidateKind::Symbol,
+                ));
             }
             session.candidates = cands;
+            // 【简繁收口 2026-11】; 引导窗（码表 ; 码词条 + 内置标点）
+            // 同属非整句展示/上屏路径：词条文本照常转换；{...} 功能词
+            // 由 apply_opencc 内部豁免、标点无繁简之分（转换恒等）。
+            self.apply_opencc(session);
             return;
         }
 
@@ -5101,6 +5702,9 @@ impl Engine {
         // wildcard_active 的冲突判定）。
         if self.wildcard_active() && session.raw.contains(self.config.input.wildcard_char) {
             session.candidates = self.wildcard_candidates(&session.raw);
+            // 【简繁收口 2026-11】通配查询结果是码表词条（非整句）：
+            // 与正常码表候选同口径转换，搜索到的词与打码打出的词一致。
+            self.apply_opencc(session);
             return;
         }
         let parsed = self.parse_locks(&session.raw);
@@ -5117,6 +5721,9 @@ impl Engine {
                 .into_iter()
                 .map(|e| self.entry_to_candidate(e))
                 .collect();
+            // 【简繁收口 2026-11】超集表候选是码表域单字（` 域直查），
+            // 非整句：与主码表候选同口径转换（无繁简之分的字转换恒等）。
+            self.apply_opencc(session);
             return;
         }
         // 整句接管：超长、带选重锁（≤4 码 + 锁时也组句），或已有提前上屏前缀
@@ -5130,6 +5737,11 @@ impl Engine {
                 if !cands.is_empty() {
                     session.candidates = cands;
                     self.apply_rerank(session);
+                    // 【整句不转换=设计 2026-11 用户拍板】整句解码候选
+                    // **不**过 apply_opencc：用户原话「一些功能我就是要整句
+                    // 里不生效的，比如简繁转换，这是对的」。此处不得顺手
+                    // 补转换（P1-1 只修非整句路径）；行为由单测
+                    // opencc_sentence_candidates_keep_original 固定。
                     return;
                 }
                 // 解码器无产物（如锁无法匹配任何段）：回退常规路径
@@ -5243,6 +5855,11 @@ impl Engine {
                                 Some((text.clone(), h.score, h.max_rank));
                         }
                         let multi = text.chars().count() >= 2;
+                        // 【整句短语合并不转换=设计 2026-11 用户拍板】本组
+                        // 候选是 ngram 现切短语（CandidateKind::Sentence），
+                        // 在 apply_opencc 之后并入 → 保持原字，不转繁简。
+                        // 这是整句相关路径的一部分，与整句解码候选同口径；
+                        // 单测 opencc_phrase_merge_keeps_original 固定住。
                         let mut cand =
                             Candidate::new(text, session.raw.clone(), CandidateKind::Sentence);
                         cand.weight = h.score;
@@ -5431,7 +6048,8 @@ impl Engine {
             if let Some(t) = fallback {
                 session
                     .candidates
-                    .push(Candidate::new(t, session.raw.clone(), CandidateKind::Symbol));
+                    .push(Candidate::new(t, session.raw.clone(), CandidateKind::Symbol,
+                ));
             }
         }
     }
@@ -5565,12 +6183,45 @@ impl Engine {
         if raw.is_empty() || !self.sentence_active() {
             return raw.clone();
         }
+        // 【T3-b 2026-11-07】(raw, 调频代际 cand_ver) 单槽缓存：此后的
+        // 重活（parse_locks+码表查询+候选重算）在 DLL ~40ms 轮询/同键
+        // 多次 state() 下原本每次全量重算；现只在 raw 或候选数据变更
+        // 后的首次快照算一次（cand_ver 由键/选词/调频/切方案等入口
+        // +1，见各处 T3-b 标记）。sentence_active 每次现算（上方早退
+        // 门），配置/解码器翻转天然绕过缓存；state(&self) 只读，Mutex
+        // 承载单槽（引擎全程在 Host 锁内，无实际竞争）。
+        {
+            let ver = self.cand_ver;
+            if let Ok(slot) = self.display_raw_cache.lock() {
+                if let Some((c_raw, c_ver, out)) = slot.as_ref() {
+                    if c_raw == raw && *c_ver == ver {
+                        return out.clone();
+                    }
+                }
+            }
+            // 锁中毒（理论不可达）→ 无缓存直算，不 panic
+        }
+        let out = self.display_raw_uncached(session);
+        if let Ok(mut slot) = self.display_raw_cache.lock() {
+            *slot = Some((raw.clone(), self.cand_ver, out.clone()));
+        }
+        out
+    }
+
+    /// 【T3-b 2026-11-07】display_raw 原计算体（缓存未命中路径）。
+    fn display_raw_uncached(&self, session: &Session) -> String {
+        let raw = &session.raw;
         let parsed = self.parse_locks(raw);
         let base = &parsed.base;
         if base.is_empty() || raw.len() <= base.len() {
             return raw.clone();
         }
-        let tail = &raw[base.len()..];
+        // 【P1 2026-11-03】编码字母表含非 ASCII 时 base.len() 是字节数、
+        // 可能落在多字节字符中间；旧实现直接切片会 UTF-8 边界 panic
+        //（state() 每帧调用 → server 进程崩）。越界/非边界一律原样返回。
+        let Some(tail) = raw.get(base.len()..) else {
+            return raw.clone();
+        };
         let mut chars = tail.chars();
         let lock_c = match (chars.next(), chars.next()) {
             (Some(c), None) => c,
@@ -5706,6 +6357,13 @@ impl Engine {
                 c.text = v;
             }
         }
+        // 【P2-3 2026-11】解析后为空串（功能词无对象，如 {重复上屏}
+        // 展开空）一律视为不可显示——与 {重复上屏N} 越界同口径。
+        // refresh_candidates 据此把该候选从引擎候选表剔除（显示/可选
+        // 一一对应）；提交路径的 did=false 分支只作防御。
+        if c.text.is_empty() {
+            return None;
+        }
         Some(c)
     }
 
@@ -5734,8 +6392,16 @@ impl Engine {
             page: session.page as u32,
         };
         let mut bytes = 0usize;
+        // 【P2-6 2026-11】选中项不可显示（{重复上屏} 无历史、{撤回} 无
+        // 历史等）时旧实现 `_ if selected => return None` → 整个候选窗
+        // 消失（用户看到的 bug）。现在：跳过不可显示项，本页还有可见项
+        // 就把高亮落到**本页首个可见项**（窗不消失）；只有**当前页**整页
+        // 无可见项才整体 None（确实无内容可画）。
+        let mut highlight_set = false;
         for (page, chunk) in session.candidates.chunks(size).enumerate() {
             menu.pages.push(menu.texts.len() as u32);
+            let page_start = menu.texts.len() as u32;
+            let mut page_visible = 0usize;
             for (offset, c) in chunk.iter().enumerate() {
                 let selected = page * size + offset == selected_abs;
                 match self.display_candidate(c) {
@@ -5747,14 +6413,22 @@ impl Engine {
                         }
                         if selected {
                             menu.selected = menu.texts.len() as u32;
+                            highlight_set = true;
                         }
                         menu.texts.push(c.text);
+                        page_visible += 1;
                     }
-                    _ if selected => return None,
+                    // 不可显示项直接跳过（选中它也不再让整窗返回 None）
                     _ => {}
                 }
             }
-            if menu.pages.last().copied() == Some(menu.texts.len() as u32) {
+            // 选中项落在本页但不可显示：高亮回退到本页首个可见项。
+            if !highlight_set && page == session.page && page_visible > 0 {
+                menu.selected = page_start;
+                highlight_set = true;
+            }
+            // 只有当前页整页无可见项才放弃投影（其余页空不影响本页显示）。
+            if page == session.page && page_visible == 0 {
                 return None;
             }
         }
@@ -5781,10 +6455,12 @@ impl Engine {
             .filter_map(|c| self.display_candidate(c)).collect();
         let selected = session.selected.checked_sub(start)
             .filter(|_| session.selected < end)
-            .and_then(|i| self.display_candidate(&session.candidates[start + i]).map(|_| {
+            .and_then(|i| {
+                self.display_candidate(&session.candidates[start + i]).map(|_| {
                 session.candidates[start..start+i].iter()
                     .filter(|c| self.display_candidate(c).is_some()).count()
-            })).unwrap_or(0);
+            })
+            }).unwrap_or(0);
         SessionState {
             raw: raw_disp,
             preedit,
@@ -5819,22 +6495,135 @@ impl Engine {
             // TestDown 预吞门用；见 SessionState 字段注释）。
             switch_recent_schema: self.config.general.switch_recent_schema,
             ctrl_space_switch: self.config.general.ctrl_space_switch,
-            keymap: self.config.keymap.map.clone(),
-            keymap_idle: self.config.keymap.map_idle.clone(),
+            // 【T3-a 2026-11-07】空表/空串跳过 clone：默认配置两键位表皆
+            // 空、export_key 常空——每帧快照免逐条分配克隆（非空时照旧
+            // 克隆，字段名/类型/顺序与 JSON 输出零变化；Arc 共享需改
+            // SessionState 字段类型，超出本改动文件边界，取保守等价实现）。
+            keymap: if self.config.keymap.map.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.config.keymap.map.clone()
+            },
+            keymap_idle: if self.config.keymap.map_idle.is_empty() {
+                std::collections::HashMap::new()
+            } else {
+                self.config.keymap.map_idle.clone()
+            },
             caps_lock: session.caps_lock,
             // 【按住键可录 2026-11】三值透传（解析在 DLL：组合匹配 +
             // 模态入口/导出快捷键执行都在 DLL 键路）。
-            freq_key: self.config.candidates.freq_key.clone(),
-            delete_key: self.config.candidates.delete_key.clone(),
-            export_key: self.config.general.export_key.clone(),
+            freq_key: if self.config.candidates.freq_key.is_empty() {
+                String::new()
+            } else {
+                self.config.candidates.freq_key.clone()
+            },
+            delete_key: if self.config.candidates.delete_key.is_empty() {
+                String::new()
+            } else {
+                self.config.candidates.delete_key.clone()
+            },
+            export_key: if self.config.general.export_key.is_empty() {
+                String::new()
+            } else {
+                self.config.general.export_key.clone()
+            },
         }
     }
+}
+
+impl Drop for Engine {
+    /// 【T2-6/T2-5b 2026-11-07】收尾纪律：先关 learn 日志发送端（写线程
+    /// recv 排空已入队条目逐批落盘后退出——不丢已入队日志），再 join
+    /// 写线程与在途切方案装载线程（两线程都不持 Host/引擎锁，无死锁
+    /// 面；join 失败不 panic，尽力而为）。
+    fn drop(&mut self) {
+        self.learn_log_tx = None;
+        if let Some(h) = self.learn_log_worker.take() {
+            let _ = h.join();
+        }
+        if let Some(p) = self.switch_pending.take() {
+            let SwitchPending { handle, retired, rx, .. } = p;
+            drop(retired);
+            drop(rx);
+            let _ = handle.join();
+        }
+    }
+}
+
+/// 【Tab 限页循环 2026-10-21】wrap（Tab 选重导航）算新 selected：
+/// 只在 page 这一页**显示出来的**候选内循环（page_size 与总长取交集），
+/// 不跨页、不越界到未显示项；len=0 安全返回 0。
+fn tab_wrap_selected(page: usize, page_size: usize, len: usize, cur: usize, dir: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let ps = page_size.max(1);
+    let start = (page * ps).min(len - 1);
+    let visible = ps.min(len - start).max(1);
+    let local = cur.min(len - 1).saturating_sub(start).min(visible - 1);
+    let next_local = if dir < 0 {
+        if local == 0 {
+            visible - 1
+        } else {
+            local - 1
+        }
+    } else {
+        (local + 1) % visible
+    };
+    start + next_local
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use hufu_types::Modifiers;
+
+    /// 【Tab 限页循环】每页 2、共 3 个候选：Tab 只在 0↔1 循环，不越界到 2。
+    #[test]
+    fn tab_wrap_stays_within_visible_page() {
+        let (mut e, _dir) = test_engine("tab-wrap-page");
+        e.config.input.tab_clear = false;
+        e.config.candidates.page_size = 2;
+        let mut s = Session::new(true);
+        s.raw = "abc".into();
+        s.candidates = ["甲", "乙", "丙"]
+            .iter()
+            .map(|t| Candidate::new(*t, "a", CandidateKind::Sentence))
+            .collect();
+        s.page = 0;
+        s.selected = 0;
+        let tab = |e: &mut Engine, s: &mut Session| {
+            let _ = e.process_key(
+                s,
+                KeyInput {
+                    key: hufu_types::KeyCode::Tab,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                },
+            );
+            (s.selected, s.page)
+        };
+        assert_eq!(tab(&mut e, &mut s), (1, 0));
+        assert_eq!(tab(&mut e, &mut s), (0, 0), "第 2 页候选不可达");
+        assert_eq!(tab(&mut e, &mut s), (1, 0));
+        // ↓ 仍可跨页：到 index 2 → page 1；该页只剩 1 个可见项，Tab 原地
+        let down = |e: &mut Engine, s: &mut Session| {
+            let _ = e.process_key(
+                s,
+                KeyInput {
+                    key: hufu_types::KeyCode::Down,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                },
+            );
+            (s.selected, s.page)
+        };
+        assert_eq!(down(&mut e, &mut s), (2, 1), "↓ 跨页不受影响");
+        assert_eq!(tab(&mut e, &mut s), (2, 1), "该页仅 1 项 → Tab 不越界");
+        // 纯函数边界：不足一页=全量回卷；空列表安全
+        assert_eq!(tab_wrap_selected(0, 5, 3, 2, 1), 0);
+        assert_eq!(tab_wrap_selected(0, 0, 0, 0, 1), 0);
+    }
 
     #[test]
     fn candidate_menu_real_pages_and_display() {
@@ -5874,12 +6663,27 @@ mod tests {
         assert_eq!(menu.pages, vec![0, 1]);
         assert_eq!(menu.selected, 0);
         assert_eq!(e.state(&s).selected, 0);
+        // 【P2-6 2026-11】选中项不可显示（{重复上屏} 无历史）不再让整个
+        // 候选窗消失：跳过该项、高亮回退到本页首个可见项。
         s.selected = 0;
-        assert!(e.candidate_menu(&s).is_none());
+        let hidden_sel = e
+            .candidate_menu(&s)
+            .expect("选中项不可显示时候选窗不消失（P2-6）");
+        assert_eq!(hidden_sel.selected, 0, "高亮回退本页首个可见项");
+        assert_eq!(hidden_sel.texts[0], "乙");
         s.selected = 2;
         s.page = 1;
         s.candidates[1].text = "{重复上屏2}".into();
-        assert!(e.candidate_menu(&s).is_none()); // hidden whole first page
+        // 非当前页整页不可显示不影响当前页投影（旧实现会整体 None）
+        let p2 = e
+            .candidate_menu(&s)
+            .expect("非当前页全隐不影响当前页候选窗（P2-6）");
+        assert_eq!(p2.page, 1);
+        assert_eq!(p2.selected, 0);
+        assert_eq!(p2.texts.len(), 2);
+        assert_eq!(p2.texts[0], s.candidates[2].text);
+        assert_eq!(p2.texts[1], "末");
+        assert_eq!(p2.pages, vec![0, 0], "第 1 页无可显项 → 起始偏移与第 2 页相同");
         s.candidates[0].text = "{日期}".into();
         let a = e.candidate_menu(&s).unwrap();
         let b = e.candidate_menu(&s).unwrap();
@@ -5944,7 +6748,7 @@ mod tests {
         )
         .unwrap();
         std::fs::write(dir.join("补充语料.txt"), "蚩奼 1000\n").unwrap();
-        let engine = Engine::with_schema_dir(&dir, Config::default()).unwrap();
+        let mut engine = Engine::with_schema_dir(&dir, Config::default()).unwrap();
         assert!(!engine.supp_hold_blocks("sf"), "sf 距语料词还剩 5 键，不挂");
         assert!(engine.supp_hold_blocks("sfc"), "sfc=蚩段完成+奼 btrq 将至（剩4），挂");
         assert!(engine.supp_hold_blocks("sfcb"), "sfcb=用户场景（剩 trq 3），挂");
@@ -5952,6 +6756,12 @@ mod tests {
         assert!(!engine.supp_hold_blocks("sfcbtrq"), "=简码变体全长，正常组句不挂");
         assert!(engine.supp_hold_blocks("sfcc"), "sfcc 剩 btrq 4，挂");
         assert!(!engine.supp_hold_blocks("sfcbx"), "分道扬镳（x 与全部变体不一致），恢复上屏");
+        // Same-sized edits must invalidate on the explicit graph-update boundary;
+        // a length/pointer-only cache key would keep the old word here.
+        engine.schema.supplement.entries[0].word = "不证".into();
+        engine.sync_sentence_user_words();
+        assert!(!engine.supp_hold_blocks("sfc"));
+        assert!(engine.supp_hold_blocks("cb"));
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -6236,6 +7046,7 @@ mod tests {
         // 整句模式下按 2：写入编码选重，不上屏，候选首为锁定结果
         let out = eng.process_key(&mut s, key('2'));
         assert!(out.commit.is_none(), "整句选重不应立即上屏（实际 {:?}）", out.commit);
+        assert_eq!(out.selection, Some(2), "锁词即报告选择，不等待最终上屏");
         assert!(out.consumed);
         let st = eng.state(&s);
         assert_eq!(st.candidates[0].text, "锁2+jd", "候选首 = 锁定名次2");
@@ -6247,6 +7058,7 @@ mod tests {
         assert_eq!(st.candidates[0].text, "锁2+jdt");
         // 空格才上屏
         let out = eng.process_key(&mut s, key(' '));
+        assert_eq!(out.selection, None, "空格确认不重记此前锁词");
         assert_eq!(out.commit.unwrap(), "锁2+jdt");
 
         // 分号锁第 2：名次换算后写入（此处字典序第2=什么 → 后缀 '2'）
@@ -6255,9 +7067,121 @@ mod tests {
         eng.process_key(&mut s2, key('d'));
         let out = eng.process_key(&mut s2, key(';'));
         assert!(out.commit.is_none());
+        assert_eq!(out.selection, Some(2));
         let st = eng.state(&s2);
         assert_eq!(st.candidates[0].text, "锁2+jd");
         assert_eq!(st.raw, "jd2", "分号归一为码表名次后缀");
+    }
+
+    /// 【整句空码豁免 2026-10-25】mock：无锁 raw 不出候选——模拟「raw
+    /// 未超最大码长时解码器只按整码出候选、不跨段切分」的真实行为
+    ///（3 码表打 suw 无此码→空窗），带锁 raw 才出候选。
+    struct LockOnlyDec;
+    impl SentenceDecoder for LockOnlyDec {
+        fn decode_rich(&self, raw: &str) -> std::sync::Arc<SentenceDecode> {
+            let p = parse_rank_locks(raw);
+            let hits = if p.locks.is_empty() || p.base.is_empty() {
+                Vec::new()
+            } else {
+                let rank = p.locks[0].1;
+                vec![SentenceHit {
+                    text: format!("锁{rank}+{}", p.base),
+                    score: -1.0,
+                    confidence: -1.0,
+                    max_rank: 1,
+                    sum_rank: 1,
+                    exact: true,
+                    word_ends: Vec::new(),
+                    segmented: p.base.clone(),
+                    partial: false,
+                    implicit2: false,
+                }]
+            };
+            std::sync::Arc::new(SentenceDecode {
+                hits,
+                truncated: false,
+                early_hits: Vec::new(),
+                early_truncated: false,
+            })
+        }
+    }
+
+    /// 【整句空码豁免 2026-10-25】现场：借来码表（无 ; 开头码）+删快符
+    /// → semicolon_guide_active=false；整句方案打 suw（su|w 各自成码、
+    /// suw 无此码→候选空窗）再按 ;。修复前：清屏直出「；」丢半截编码；
+    /// 修复后：走锁路径归一为位次后缀 suw2，候选恢复。非整句对照
+    ///（auto_clear_empty 关、raw 停在死码）维持直出「；」原语义。
+    #[test]
+    fn semicolon_empty_cands_sentence_exemption() {
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "hufu-eng-整句semi豁免-{}-{}",
+            std::process::id(),
+            ts
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.txt"),
+            "#hufu-dict v1 name=t\nsu\t让\nw\t我\nw\t我们\n",
+        )
+        .unwrap();
+        let mut cfg = hufu_config::Config::default();
+        cfg.sentence.enabled = true;
+        cfg.sentence.auto_enable = true;
+        let mut eng = Engine::with_schema_dir(&dir, cfg).unwrap();
+        eng.set_sentence_decoder(Some(std::sync::Arc::new(LockOnlyDec)));
+
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('s'));
+        eng.process_key(&mut s, key('u'));
+        eng.process_key(&mut s, key('w'));
+        assert!(
+            eng.state(&s).candidates.is_empty(),
+            "suw 空窗（无此码、无前缀延续）——触发态"
+        );
+        let out = eng.process_key(&mut s, key(';'));
+        assert!(out.commit.is_none(), "不得丢半截编码直出「；」");
+        assert_eq!(s.raw, "suw2", "; 归一为码表名次后缀（我们=w 第2）");
+        let st = eng.state(&s);
+        assert!(!st.candidates.is_empty(), "锁后候选恢复");
+        let out = eng.process_key(&mut s, key(' '));
+        assert_eq!(out.commit.unwrap(), "锁2+suw");
+
+        // 非整句对照：auto_clear_empty 关掉让 raw 停在死码 suw（空候选
+        // 无延续），; 维持清屏直出「；」——修复不碰非整句语义。
+        let dir2 = std::env::temp_dir().join(format!(
+            "hufu-eng-semi对照B-{}-{}",
+            std::process::id(),
+            ts
+        ));
+        let _ = std::fs::remove_dir_all(&dir2);
+        std::fs::create_dir_all(&dir2).unwrap();
+        std::fs::write(
+            dir2.join("main.txt"),
+            "#hufu-dict v1 name=t\nsu\t让\nw\t我\nw\t我们\n",
+        )
+        .unwrap();
+        let mut cfg2 = hufu_config::Config::default();
+        cfg2.sentence.enabled = true;
+        cfg2.sentence.auto_enable = true;
+        cfg2.input.auto_clear_empty = false;
+        let mut eng2 = Engine::with_schema_dir(&dir2, cfg2).unwrap();
+        eng2.set_sentence_decoder(Some(std::sync::Arc::new(LockOnlyDec)));
+        let mut s2 = Session::new(true);
+        eng2.process_key(&mut s2, key('s'));
+        eng2.process_key(&mut s2, key('u'));
+        eng2.process_key(&mut s2, key('w'));
+        assert!(eng2.state(&s2).candidates.is_empty(), "非整句死码空候选");
+        let out = eng2.process_key(&mut s2, key(';'));
+        assert_eq!(out.commit.as_deref(), Some("；"), "非整句空码 ; 直出；不变");
+        assert!(s2.raw.is_empty(), "非整句清屏");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_dir_all(&dir2);
     }
 
     #[test]
@@ -6665,17 +7589,20 @@ mod tests {
         eng.process_key(&mut s, key('j'));
         eng.process_key(&mut s, key('d'));
         let out = eng.process_key(&mut s, key('3'));
+        assert_eq!(out.selection, Some(3));
         assert_eq!(out.commit.unwrap(), "新", "用户词选重直接上屏");
         // 按 4（加=码表第3）→ 锁式 raw=jd3，回显 jd4（显示名次还原）
         let mut s2 = Session::new(true);
         eng.process_key(&mut s2, key('j'));
         eng.process_key(&mut s2, key('d'));
         let out2 = eng.process_key(&mut s2, key('4'));
+        assert_eq!(out2.selection, Some(4), "报告显示名次，非内部码表锁值");
         assert!(out2.commit.is_none(), "码表词锁式不上屏");
         assert_eq!(s2.raw, "jd3", "内部锁值=码表名次 3");
         assert_eq!(out2.state.as_ref().unwrap().raw, "jd4", "回显还原=显示名次 4");
         // 锁态再按 3（新，用户词）→ 改选直接上屏（不堆死码）
         let out3 = eng.process_key(&mut s2, key('3'));
+        assert_eq!(out3.selection, Some(3));
         assert_eq!(out3.commit.unwrap(), "新", "锁态改选用户词直接上屏");
         // 锁态再按数字（码表词）→ 重锁（替换名次，不追加）
         let mut s3 = Session::new(true);
@@ -6683,10 +7610,12 @@ mod tests {
         eng.process_key(&mut s3, key('d'));
         eng.process_key(&mut s3, key('4')); // raw=jd3
         let out4 = eng.process_key(&mut s3, key('2')); // 到的=码表2
+        assert_eq!(out4.selection, Some(2));
         assert!(out4.commit.is_none());
         assert_eq!(s3.raw, "jd2", "锁态重锁：raw 仍单锁（码表名次2），非 jd32");
         // 连按数字不堆死码：再按 4 → 仍 jd3
         let out5 = eng.process_key(&mut s3, key('4'));
+        assert_eq!(out5.selection, Some(4));
         assert_eq!(s3.raw, "jd3", "连按数字重锁，raw 恒单锁");
         assert_eq!(out5.state.as_ref().unwrap().raw, "jd4", "回显随按键还原");
     }
@@ -6993,8 +7922,7 @@ mod tests {
         .unwrap();
         std::fs::write(
             dir.join("用户调整.txt"),
-            "{置顶}jd\t就\n",
-        )
+            "{置顶}jd\t就\n")
         .unwrap();
         eng.reload_user_data();
         let mut s = Session::new(true);
@@ -7039,6 +7967,51 @@ mod tests {
         );
         assert_eq!(st.selected, 2, "高亮 = 第 3 项（页内下标 2）");
         assert!(st.raw.is_empty(), "选重后编码已清");
+    }
+
+    // 【引号配对跨中英切换 2026-11-08】中文态打 “ 后 Shift 切英文打字
+    // 再切回，下一引号必须是 ”（闭合）。修复前：内建切换路径的
+    // session.pair.reset() 清状态，导致切回后永远输出 “（用户实锤）。
+    #[test]
+    fn quote_pair_survives_en_switch() {
+        let (mut eng, _dir) = test_engine("quote_pair_switch");
+        let mut s = Session::new(true);
+        // 中文态打 " → 左引号 “
+        let o = eng.process_key(
+            &mut s,
+            KeyInput { key: KeyCode::Char('"'), modifiers: Modifiers::default(), is_press: true,
+            },
+        );
+        assert_eq!(o.commit.as_deref(), Some("“"), "第一个双引号=左引号");
+        // Shift 切英文（空态内建切换，shift_switch 默认开）
+        eng.process_key(
+            &mut s,
+            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
+        assert!(!s.chinese, "已切英文");
+        // 英文态打几个字母（直出，不碰组字）
+        for c in ['a', 'b', 'c'] {
+            eng.process_key(
+                &mut s,
+                KeyInput { key: KeyCode::Char(c), modifiers: Modifiers::default(), is_press: true,
+                },
+            );
+        }
+        // Shift 切回中文
+        eng.process_key(
+            &mut s,
+            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
+        assert!(s.chinese, "已切回中文");
+        // 再打 " → 必须闭合 ”
+        let o = eng.process_key(
+            &mut s,
+            KeyInput { key: KeyCode::Char('"'), modifiers: Modifiers::default(), is_press: true,
+            },
+        );
+        assert_eq!(o.commit.as_deref(), Some("”"), "切英文打字再切回后引号仍配对（右引号）");
     }
 
     // 【` 键四态 2026-09-06】空态单击=反查、反查态再按=「·」上屏、
@@ -7362,6 +8335,18 @@ mod tests {
         let got = sink.lock().unwrap().clone();
         assert!(got.contains(&("fj".into(), "行".into())), "用户词同步: {got:?}");
         assert!(got.contains(&("xx".into(), "测试词".into())), "全部词条: {got:?}");
+
+        // Sentence reload may replace the public supplement directly. Its
+        // explicit invalidation must make the next decoder receive fresh words,
+        // even though set_sentence_decoder reuses an already prepared cache.
+        eng.schema.supplement.entries = vec![hufu_dict::supplement::SupplementEntry {
+            word: "啊就".into(),
+            weight: 1.0,
+        }];
+        eng.invalidate_supplement_cache();
+        eng.set_sentence_decoder(Some(Arc::new(Rec(sink.clone()))));
+        let got = sink.lock().unwrap().clone();
+        assert!(got.iter().any(|(_, word)| word == "啊就"), "新语料重注入: {got:?}");
     }
 
     // 【2026-09-06 批次】/ 双档（直出/命名空间）、` 顶屏带·、/jq 加权
@@ -7469,8 +8454,7 @@ mod tests {
         // 逆向序：{添加} 在前 {删除} 在后 → 删除赢（后操作覆盖）
         std::fs::write(
             dir.join("用户调整.txt"),
-            "{添加}jd\t新\n{删除}jd\t就\n",
-        )
+            "{添加}jd\t新\n{删除}jd\t就\n")
         .unwrap();
         eng.reload_user_data();
         let mut s2 = Session::new(true);
@@ -7599,6 +8583,85 @@ mod tests {
         assert!(!eng.wildcard_active(), "反查引导键冲突=关闭");
     }
 
+    /// 【通配候选删词 2026-10-26】通配候选可删词（Ctrl+Shift+数字 /
+    /// Ctrl+Delete / 右键删词同管线）：{删除}真实码\t词 落 用户调整.txt
+    ///（原始码表不动），通配列表与该码直查立即隐藏；跨码占位符不跟号、
+    /// 不写 {整序}/{添加} 垃圾行（跨码列表整组落盘=灾难）。
+    #[test]
+    fn wildcard_delete_candidate() {
+        let dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("target")
+            .join(format!("t-wildcard-del-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("main.txt"),
+            "#hufu-dict v1 name=t\ndx\t动\ndd\t等\ndb\t①\n",
+        )
+        .unwrap();
+        let mut eng = Engine::with_schema_dir(&dir, hufu_config::Config::default()).unwrap();
+        eng.config.input.wildcard_enabled = true;
+
+        // d\ → [动, 等, ①]（码表行序，横跨 dx/dd/db 三码）
+        let mut s = Session::new(true);
+        for ch in ['d', '\\'] {
+            eng.process_key(&mut s, key(ch));
+        }
+        let texts: Vec<&str> = s.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts, vec!["动", "等", "①"], "通配候选跨三码");
+
+        // Ctrl+Shift+2 删第 2 位「等」（真实码 dd）
+        eng.process_key(
+            &mut s,
+            KeyInput {
+                key: KeyCode::Char('2'),
+                modifiers: Modifiers {
+                    ctrl: true,
+                    shift: true,
+                    ..Default::default()
+                },
+                is_press: true,
+            },
+        );
+        let texts2: Vec<&str> = s.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts2, vec!["动", "①"], "删词后通配列表塌位");
+        assert_eq!(s.raw, "d\\", "raw 保留（继续搜索）");
+
+        // 持久化：仅一条 {删除} 真实码行；无 {整序}/{添加}（整组落盘对
+        // 跨码列表=垃圾行；① 也不被跟号改写成 ②）
+        let log = std::fs::read_to_string(dir.join("用户调整.txt")).unwrap();
+        assert!(log.contains("{删除}dd\t等"), "删除日志: {log}");
+        assert!(!log.contains("{整序}"), "无整序垃圾: {log}");
+        assert!(!log.contains("{添加}"), "无 pN/改号垃圾: {log}");
+
+        // 原始码表不动（文件与内存态）；该码直查已隐藏
+        let raw = std::fs::read_to_string(dir.join("main.txt")).unwrap();
+        assert!(raw.contains("dd\t等"), "码表原文不动");
+        let dd: Vec<&str> = eng
+            .schema
+            .dict
+            .lookup("dd")
+            .iter()
+            .map(|e| e.text.as_str())
+            .collect();
+        assert_eq!(dd, ["等"], "码表内存态不受污染");
+        let mut s2 = Session::new(true);
+        eng.process_key(&mut s2, key('d'));
+        eng.process_key(&mut s2, key('d'));
+        let dd_c: Vec<&str> = s2.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert!(!dd_c.contains(&"等"), "该码直查隐藏: {dd_c:?}");
+
+        // reload（候选框消失的延迟重载）后回放语义保持
+        eng.reload_user_data();
+        let mut s3 = Session::new(true);
+        for ch in ['d', '\\'] {
+            eng.process_key(&mut s3, key(ch));
+        }
+        let texts3: Vec<&str> = s3.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(texts3, vec!["动", "①"], "reload 后仍隐藏");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// 【自定义按键·开关绑定 2026-10-07】s2t/emoji 键控翻转：按一下开、
     /// 再按还原；置 pending_config_save（host 出口落盘）。fixture 走
     /// manifest target（temp_dir 在部分环境拒绝访问——test_engine 同病）。
@@ -7647,7 +8710,8 @@ mod tests {
             .join(format!("t-shift-upper-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\njd\t就\njd\t到的\njd\t加\n").unwrap();
+        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\njd\t就\njd\t到的\njd\t加\n",
+        ).unwrap();
         let mut eng = Engine::with_schema_dir(&dir, hufu_config::Config::default()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let sk = |c: char| {
@@ -7725,12 +8789,14 @@ mod tests {
         // = [行,锁1+jd,到的]：数字 1=行、2=锁1+jd、越界按 4=死键
         let out = eng.process_key(&mut s, key('1'));
         assert_eq!(out.commit.as_deref(), Some("行"), "翻页后数字 1=当前页首项");
+        assert_eq!(out.selection, Some(1));
         let mut s2 = Session::new(true);
         eng.process_key(&mut s2, key('j'));
         eng.process_key(&mut s2, key('d'));
         eng.process_key(&mut s2, key('='));
         let out2 = eng.process_key(&mut s2, key('2'));
         assert_eq!(out2.commit.as_deref(), Some("锁1+jd"), "翻页后数字 2=当前页次项");
+        assert_eq!(out2.selection, Some(2));
         // 页内越界（第 2 页 3 项按 4）=死键
         let mut s3 = Session::new(true);
         eng.process_key(&mut s3, key('j'));
@@ -7738,6 +8804,7 @@ mod tests {
         eng.process_key(&mut s3, key('='));
         let out3 = eng.process_key(&mut s3, key('4'));
         assert!(out3.commit.is_none(), "页内越界=死键");
+        assert_eq!(out3.selection, None);
         assert_eq!(s3.raw, "jd", "死键不动组段");
         // 空格仍是当前页首项（既有行为）
         let mut s4 = Session::new(true);
@@ -7746,6 +8813,7 @@ mod tests {
         eng.process_key(&mut s4, key('='));
         let out4 = eng.process_key(&mut s4, key(' '));
         assert_eq!(out4.commit.as_deref(), Some("行"), "翻页后空格=当前页首项");
+        assert_eq!(out4.selection, None);
         // 【顶字页基准 2026-10-11】整句态翻页后标点顶字同样=当前页首项
         let mut s5 = Session::new(true);
         eng.process_key(&mut s5, key('j'));
@@ -7801,7 +8869,8 @@ mod tests {
             .join(format!("t-en-commit-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\na\t啊\naa\t阿\n").unwrap();
+        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\na\t啊\naa\t阿\n",
+        ).unwrap();
         let mut eng = Engine::with_schema_dir(&dir, hufu_config::Config::default()).unwrap();
         let _ = std::fs::remove_dir_all(&dir);
         let k = |code: KeyCode| KeyInput {
@@ -7832,7 +8901,9 @@ mod tests {
         eng.process_key(&mut s, key('a'));
         let mut m = Modifiers::default();
         m.ctrl = true;
-        let o = eng.process_key(&mut s, KeyInput { key: KeyCode::Char(' '), modifiers: m, is_press: true });
+        let o = eng.process_key(&mut s, KeyInput { key: KeyCode::Char(' '), modifiers: m, is_press: true,
+            },
+        );
         assert_eq!(o.commit.as_deref(), Some("a"), "Ctrl+空格切英上屏编码");
         assert!(!s.chinese && s.raw.is_empty());
 
@@ -7866,7 +8937,9 @@ mod tests {
         eng.process_key(&mut s, key('a'));
         let mut m = Modifiers::default();
         m.ctrl = true;
-        let o = eng.process_key(&mut s, KeyInput { key: KeyCode::Char(' '), modifiers: m, is_press: true });
+        let o = eng.process_key(&mut s, KeyInput { key: KeyCode::Char(' '), modifiers: m, is_press: true,
+            },
+        );
         assert!(o.consumed && o.commit.is_none(), "关：Ctrl+空格丢码只切");
         assert!(!s.chinese && s.raw.is_empty());
 
@@ -8021,14 +9094,18 @@ mod tests {
         fn decode_rich(&self, raw: &str) -> std::sync::Arc<SentenceDecode> {
             let hits = if raw == "javz" {
                 vec![
-                    SentenceHit { text: "们服".into(), score: -5.0, confidence: -5.0, max_rank: 1, sum_rank: 2, exact: true, word_ends: vec![(1,2),(2,4)], segmented: "ja vz".into(), partial: false, implicit2: false },
-                    SentenceHit { text: "舒服".into(), score: -5.5, confidence: -5.5, max_rank: 2, sum_rank: 3, exact: true, word_ends: vec![(1,2),(2,4)], segmented: "ja vz".into(), partial: false, implicit2: false },
-                    SentenceHit { text: "们改变".into(), score: -6.0, confidence: -6.0, max_rank: 1, sum_rank: 3, exact: true, word_ends: vec![(1,2),(3,4)], segmented: "ja vz".into(), partial: false, implicit2: false },
+                    SentenceHit { text: "们服".into(), score: -5.0, confidence: -5.0, max_rank: 1, sum_rank: 2, exact: true, word_ends: vec![(1,2),(2,4)], segmented: "ja vz".into(), partial: false, implicit2: false,
+                    },
+                    SentenceHit { text: "舒服".into(), score: -5.5, confidence: -5.5, max_rank: 2, sum_rank: 3, exact: true, word_ends: vec![(1,2),(2,4)], segmented: "ja vz".into(), partial: false, implicit2: false,
+                    },
+                    SentenceHit { text: "们改变".into(), score: -6.0, confidence: -6.0, max_rank: 1, sum_rank: 3, exact: true, word_ends: vec![(1,2),(3,4)], segmented: "ja vz".into(), partial: false, implicit2: false,
+                    },
                 ]
             } else {
                 Vec::new()
             };
-            std::sync::Arc::new(SentenceDecode { hits, truncated: false, early_hits: Vec::new(), early_truncated: false })
+            std::sync::Arc::new(SentenceDecode { hits, truncated: false, early_hits: Vec::new(), early_truncated: false,
+            })
         }
     }
 
@@ -8039,6 +9116,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let mut eng = Engine::with_schema_dir(&dir, Config::default()).unwrap();
         eng.set_sentence_decoder(Some(std::sync::Arc::new(DepthMock)));
+        eng.config.sentence.rerank.enabled = true;
         let mut s = Session::new(true);
         s.raw = "javz".into();
         s.candidates = vec![
@@ -8049,7 +9127,8 @@ mod tests {
         // Qwen 把「舒服」排第一（词频偏爱）
         {
             let mut cache = eng.rerank_cache.lock().unwrap();
-            cache.insert("javz".into(), vec!["舒服".into(), "们改变".into(), "们服".into()]);
+            cache.insert(eng.rerank_key(&s, &Engine::rerank_context(&s)), vec!["舒服".into(), "们改变".into(), "们服".into()],
+            );
         }
         eng.refresh_rerank(&mut s);
         let texts: Vec<&str> = s.candidates.iter().map(|c| c.text.as_str()).collect();
@@ -8085,12 +9164,125 @@ mod tests {
         //    按 Qwen 顺序自由重排（老痒痒可居首）。
         {
             let mut cache = eng.rerank_cache.lock().unwrap();
-            cache.insert("qlagy".into(), vec!["老鬼".into(), "老痒痒".into()]);
+            cache.insert(eng.rerank_key(&s, &Engine::rerank_context(&s)), vec!["老鬼".into(), "老痒痒".into()],
+            );
         }
         eng.refresh_rerank(&mut s);
         let pos_lg = s.candidates.iter().position(|c| c.text == "老鬼").unwrap();
         assert_eq!(pos_lg, s.candidates.len() - 1, "过程态恒沉底: {:?}", s.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>());
         assert!(s.candidates[0].text != "老鬼", "过程态不可居首");
+    }
+
+    /// 【重排×提交门控 2026-10-29】v1.9.4 用户实锤：整句重排只在候选
+    /// 窗生效，空格落盘还是重排前的旧首选。根因 = 两段式提交门控
+    /// （select_first → decode_rich_full 全量重解 → refresh_candidates
+    /// 同 key 重建候选）后，rerank_applied_key 幂等闸挡住缓存序重放。
+    /// 修复 = refresh_candidates 清列表时同步清 applied 标记。本测试
+    /// 复刻全链：同 key 二次重建后重排序必须保持，且空格提交吃重排后
+    /// 的首选。
+    struct GateMock;
+    impl SentenceDecoder for GateMock {
+        fn decode_rich(&self, raw: &str) -> std::sync::Arc<SentenceDecode> {
+            // ngram 初排序：甲 > 乙 > 丙（甲乙同深度 sum=2，丙 sum=3）
+            let hits = if raw == "javzq" {
+                vec![
+                    SentenceHit { text: "甲".into(), score: -5.0, confidence: -5.0, max_rank: 1, sum_rank: 2, exact: true, word_ends: vec![(1,5)], segmented: "javzq".into(), partial: false, implicit2: false,
+                    },
+                    SentenceHit { text: "乙".into(), score: -5.2, confidence: -5.2, max_rank: 1, sum_rank: 2, exact: true, word_ends: vec![(1,5)], segmented: "javzq".into(), partial: false, implicit2: false,
+                    },
+                    SentenceHit { text: "丙".into(), score: -6.0, confidence: -6.0, max_rank: 1, sum_rank: 3, exact: true, word_ends: vec![(1,5)], segmented: "javzq".into(), partial: false, implicit2: false,
+                    },
+                ]
+            } else {
+                Vec::new()
+            };
+            std::sync::Arc::new(SentenceDecode { hits, truncated: false, early_hits: Vec::new(), early_truncated: false,
+            })
+        }
+        // 两段式开启：提交门控走 decode_rich_full → Some
+        fn decode_rich_full(&self, raw: &str) -> Option<std::sync::Arc<SentenceDecode>> {
+            Some(self.decode_rich(raw))
+        }
+    }
+
+    #[test]
+    fn rerank_survives_commit_gate_rebuild() {
+        let dir = std::env::temp_dir().join("hufu-eng-gate-rerank");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut eng = Engine::with_schema_dir(&dir, Config::default()).unwrap();
+        eng.set_sentence_decoder(Some(std::sync::Arc::new(GateMock)));
+        eng.config.sentence.auto_enable = false; // 整句域立即可用（不挑方案名）
+        eng.config.sentence.rerank.enabled = true;
+        let mut s = Session::new(true);
+        s.raw = "javzq".into(); // 5 键 > max_code_length ⇒ 整句接管
+        let key = eng.rerank_key(&s, &Engine::rerank_context(&s));
+        // Qwen 缓存序：乙 > 甲 > 丙（乙与甲同选重深度，允许居首）
+        {
+            let mut cache = eng.rerank_cache.lock().unwrap();
+            cache.insert(key.clone(), vec!["乙".into(), "甲".into(), "丙".into()]);
+        }
+        eng.refresh_candidates(&mut s);
+        let t1: Vec<&str> = s.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(t1, vec!["乙", "甲", "丙"], "首次刷新即应用重排: {t1:?}");
+        assert_eq!(s.rerank_applied_key, key);
+        // 提交门控路径 = 同 key 重建（decode_rich_full 全量重解后
+        // refresh_candidates）：幂等闸不得挡缓存序重放
+        eng.refresh_candidates(&mut s);
+        let t2: Vec<&str> = s.candidates.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(t2, vec!["乙", "甲", "丙"], "同 key 重建后重排必须保持（v1.9.4 空格落盘旧序根因）: {t2:?}");
+        // 空格提交：落盘必须是重排后的首选「乙」
+        let o = eng.select_first(&mut s);
+        assert_eq!(o.commit.as_deref(), Some("乙"), "空格提交必须吃重排后首选: {:?}", o.commit);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rerank_cache_separates_context_and_schema() {
+        let (mut eng, _dir) = test_engine("rerank-context");
+        eng.config.sentence.rerank.enabled = true;
+        let mut first = Session::new(true);
+        first.raw = "ab".into();
+        first.tail_context = "第一段前文".into();
+        first.candidates = vec![
+            Candidate::new("甲", "ab", CandidateKind::Sentence),
+            Candidate::new("乙", "ab", CandidateKind::Sentence),
+        ];
+        let key = eng.rerank_request(&first).unwrap().0;
+        eng.rerank_cache.lock().unwrap().insert(key.clone(), vec!["乙".into(), "甲".into()]);
+        let mut other = first.clone();
+        other.tail_context = "另一段前文".into();
+        assert_ne!(eng.rerank_request(&other).unwrap().0, key);
+        eng.refresh_rerank(&mut other);
+        assert_eq!(other.candidates[0].text, "甲", "其他前文不能套用旧判序");
+        eng.refresh_rerank(&mut first);
+        assert_eq!(first.candidates[0].text, "乙", "同前文仍能命中重排");
+        eng.schema.dir = eng.schema.dir.join("other-schema");
+        assert_ne!(eng.rerank_request(&first).unwrap().0, key);
+        first.candidates.reverse();
+        eng.refresh_rerank(&mut first);
+        assert_eq!(first.candidates[0].text, "甲", "不同方案不能套用旧判序");
+        eng.schema.dir.pop();
+        assert_eq!(eng.rerank_request(&first).unwrap().0, key);
+        eng.set_sentence_decoder(None);
+        assert_ne!(eng.rerank_request(&first).unwrap().0, key, "解码器重载同样隔离迟到缓存");
+    }
+
+    #[test]
+    fn disabled_rerank_does_not_apply_cached_order() {
+        let (mut eng, _dir) = test_engine("rerank-disabled");
+        eng.config.sentence.rerank.enabled = true;
+        let mut s = Session::new(true);
+        s.raw = "ab".into();
+        s.candidates = vec![
+            Candidate::new("甲", "ab", CandidateKind::Sentence),
+            Candidate::new("乙", "ab", CandidateKind::Sentence),
+        ];
+        let key = eng.rerank_request(&s).unwrap().0;
+        eng.rerank_cache.lock().unwrap().insert(key, vec!["乙".into(), "甲".into()]);
+        eng.config.sentence.rerank.enabled = false;
+        eng.refresh_rerank(&mut s);
+        assert_eq!(s.candidates[0].text, "甲", "关闭重排后不得继续吃旧缓存");
     }
 
     // 【2026-09-06 用户规格→2026-09-08 双档】\ 命令模式取消；
@@ -8444,7 +9636,9 @@ mod tests {
         let mut s5 = Session::new(true);
         eng.process_key(&mut s5, key('1'));
         eng.process_key(&mut s5, key('.'));
-        let o7 = eng.process_key(&mut s5, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true });
+        let o7 = eng.process_key(&mut s5, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert!(o7.consumed && o7.commit.is_none(), "Esc 取消");
         assert_eq!(s5.raw, "", "组段已清");
 
@@ -8522,9 +9716,11 @@ mod tests {
         let schema = dir.join("schema");
         std::fs::create_dir_all(&schema).unwrap();
         std::fs::create_dir_all(dir.join("转换词典")).unwrap();
-        std::fs::write(schema.join("main.txt"), "#hufu-dict v1 name=t\nh\t后\nhq\t后来\n").unwrap();
+        std::fs::write(schema.join("main.txt"), "#hufu-dict v1 name=t\nh\t后\nhq\t后来\n",
+        ).unwrap();
         std::fs::write(dir.join("转换词典").join("STPhrases.txt"), "后来\t後來\n").unwrap();
-        std::fs::write(dir.join("转换词典").join("STCharacters.txt"), "后\t後\n来\t來\n").unwrap();
+        std::fs::write(dir.join("转换词典").join("STCharacters.txt"), "后\t後\n来\t來\n",
+        ).unwrap();
         std::fs::write(dir.join("转换词典").join("emoji.txt"), "后\t后 👑\n").unwrap();
         let mut cfg = hufu_config::Config::default();
         cfg.opencc.enabled = true;
@@ -8958,8 +10154,7 @@ mod tests {
         let gen: hufu_config::GeneralSection = serde_json::from_str("{}").unwrap();
         assert_eq!(gen.export_key, "");
         let sec: hufu_config::CandidatesSection = serde_json::from_str(
-            r#"{"freq_key":"capslock","delete_key":"alt"}"#,
-        )
+            r#"{"freq_key":"capslock","delete_key":"alt"}"#)
         .unwrap();
         assert_eq!(sec.freq_key, "capslock");
         assert_eq!(sec.delete_key, "alt");
@@ -9089,19 +10284,27 @@ mod tests {
 
         // item 6：Esc 双行为（esc_undo 默认关=透传）
         let mut s5 = Session::new(true);
-        let o = eng.process_key(&mut s5, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true });
+        let o = eng.process_key(&mut s5, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert!(!o.consumed && o.commit.is_none(), "esc_undo 关时空态 Esc 透传");
         // 开：空态 Esc = 撤回（空提交+back）；连按撤更早
         eng.config.general.esc_undo = true;
         let mut s6 = Session::new(true);
-        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true });
+        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert!(o.consumed, "esc_undo 开空态 Esc 撤回（consumed）");
         assert_eq!(o.commit.as_deref(), Some(""));
         assert_eq!(o.back, "再次".chars().count() as u8, "Esc 撤回 back=2");
-        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true });
+        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert_eq!(o.back, "重复我".chars().count() as u8, "连按 Esc 撤更早");
         // 撤光后透传
-        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true });
+        let o = eng.process_key(&mut s6, KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert!(!o.consumed, "撤光后 Esc 恢复透传");
         // esc_undo_ready 标记联动（DLL TestDown 用）
         assert!(!eng.state(&s6).esc_undo_ready, "撤光后 ready=false");
@@ -9296,8 +10499,7 @@ mod tests {
         // 反例：文件名含「超集」但内容是普通主码表 → 不进副表
         std::fs::write(
             dir.join("我的超集.txt"),
-            "zz\t字\nzy\t自\n",
-        )
+            "zz\t字\nzy\t自\n")
         .unwrap();
         let mut cfg = Config::default();
         cfg.reverse.enabled = false;
@@ -9384,11 +10586,13 @@ mod tests {
         eng.process_key(&mut s, key('j'));
         eng.process_key(&mut s, key('d'));
         let o = eng.process_key(&mut s, key('q'));
+        assert_eq!(o.selection, Some(1), "显式首选键也报告选择");
         assert_eq!(o.commit.as_deref(), Some("就"), "q = 第 1 选重键（首选）");
         let mut s2 = Session::new(true);
         eng.process_key(&mut s2, key('j'));
         eng.process_key(&mut s2, key('d'));
         let o = eng.process_key(&mut s2, key('w'));
+        assert_eq!(o.selection, Some(2));
         assert_eq!(o.commit.as_deref(), Some("到的"), "w = 第 2 选重键");
         // 空表：q 不是选重键（fallback：q 是编码字符进 raw 续码）
         eng.config.candidates.custom_select_keys = Vec::new();
@@ -9397,6 +10601,108 @@ mod tests {
         eng.process_key(&mut s3, key('d'));
         let o = eng.process_key(&mut s3, key('2'));
         assert_eq!(o.commit.as_deref(), Some("到的"), "空表数字默认零差异");
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selection_metadata_tracks_real_rank_actions_without_sound() {
+        let (mut eng, dir) = test_engine("selection-metadata");
+        eng.config.sound.enabled = false;
+        for (key_code, rank) in [
+            (KeyCode::Char(';'), 2),
+            (KeyCode::Char('\''), 3),
+            (KeyCode::Char('1'), 1),
+            (KeyCode::Char('2'), 2),
+            (KeyCode::CapsLock, 2),
+            (KeyCode::ShiftLeft, 3),
+        ] {
+            eng.config
+                .keymap
+                .map
+                .insert("capslock".into(), "select2".into());
+            eng.config
+                .keymap
+                .map
+                .insert("shiftleft".into(), "select3".into());
+            let mut session = Session::new(true);
+            assert_eq!(eng.process_key(&mut session, key('j')).selection, None);
+            assert_eq!(eng.process_key(&mut session, key('d')).selection, None);
+            let out = eng.process_key(
+                &mut session,
+                KeyInput {
+                    key: key_code,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                },
+            );
+            assert!(out.commit.as_ref().is_some_and(|text| !text.is_empty()));
+            assert_eq!(
+                out.selection,
+                Some(rank),
+                "actual selection via {key_code:?}"
+            );
+            assert_eq!(
+                out.sound, None,
+                "statistics must not depend on sound.enabled"
+            );
+            assert_eq!(eng.process_key(&mut session, key(',')).selection, None);
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn selection_metadata_excludes_confirmation_literals_and_overrun() {
+        let (mut eng, dir) = test_engine("selection-nonactions");
+        for confirmation in [KeyCode::Space, KeyCode::Enter] {
+            let mut session = Session::new(true);
+            eng.process_key(&mut session, key('j'));
+            eng.process_key(&mut session, key('d'));
+            let out = eng.process_key(
+                &mut session,
+                KeyInput {
+                    key: confirmation,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                },
+            );
+            assert_eq!(
+                out.selection, None,
+                "default confirmation is not explicit rank selection"
+            );
+        }
+        let mut idle = Session::new(true);
+        assert_eq!(
+            eng.process_key(&mut idle, key('2')).selection,
+            None,
+            "plain digit"
+        );
+        assert_eq!(
+            eng.process_key(&mut idle, key(';')).selection,
+            None,
+            "plain punctuation / guide"
+        );
+        for invalid in ['9', ';'] {
+            let mut session = Session::new(true);
+            eng.process_key(&mut session, key('a')); // only one exact candidate
+            let out = eng.process_key(&mut session, key(invalid));
+            assert!(
+                out.commit.is_some(),
+                "overrun still performs the existing top-commit fallback"
+            );
+            assert_eq!(
+                out.selection, None,
+                "no candidate was selected by {invalid}"
+            );
+        }
+        eng.config.keymap.map.insert("q".into(), "select9".into());
+        let mut missing = Session::new(true);
+        eng.process_key(&mut missing, key('j'));
+        eng.process_key(&mut missing, key('d'));
+        assert_eq!(
+            eng.process_key(&mut missing, key('q')).selection,
+            None,
+            "invalid mapped rank"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9418,6 +10724,117 @@ mod tests {
         let mut s4 = Session::new(true);
         let o = eng.process_key(&mut s4, key('a'));
         assert_eq!(o.sound, None);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn idle_typing_keys_sound_without_changing_passthrough_or_text() {
+        let (mut eng, dir) = test_engine("snd-passthrough");
+        eng.config.sound.enabled = true;
+        for chinese in [true, false] {
+            for code in [
+                KeyCode::Backspace,
+                KeyCode::Space,
+                KeyCode::Char('0'),
+                KeyCode::Char('9'),
+                KeyCode::Numpad('1'),
+                KeyCode::Numpad('9'),
+            ] {
+                let mut s = Session::new(chinese);
+                let input = KeyInput {
+                    key: code,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                };
+                let audible = eng.process_key(&mut s, input);
+                assert!(!audible.consumed, "{chinese:?} {code:?}");
+                assert!(audible.commit.is_none());
+                assert_eq!(
+                    audible.sound.as_deref(),
+                    Some("key"),
+                    "{chinese:?} {code:?}"
+                );
+                assert!(s.raw.is_empty());
+
+                eng.config.sound.enabled = false;
+                let silent = eng.process_key(&mut Session::new(chinese), input);
+                assert_eq!(silent.consumed, audible.consumed);
+                assert_eq!(silent.commit, audible.commit);
+                assert_eq!(silent.sound, None);
+                eng.config.sound.enabled = true;
+            }
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn passthrough_shortcuts_navigation_and_keyup_do_not_gain_sound() {
+        let (mut eng, dir) = test_engine("snd-shortcuts");
+        eng.config.sound.enabled = true;
+        eng.config.general.ctrl_space_switch = false;
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Space,
+            KeyCode::Char('3'),
+            KeyCode::Numpad('3'),
+        ] {
+            for modifiers in [
+                Modifiers {
+                    ctrl: true,
+                    ..Default::default()
+                },
+                Modifiers {
+                    alt: true,
+                    ..Default::default()
+                },
+                Modifiers {
+                    meta: true,
+                    ..Default::default()
+                },
+            ] {
+                let out = eng.process_key(
+                    &mut Session::new(false),
+                    KeyInput {
+                        key: code,
+                        modifiers,
+                        is_press: true,
+                    },
+                );
+                assert!(!out.consumed);
+                assert_eq!(out.sound, None, "{code:?} {modifiers:?}");
+            }
+        }
+        for code in [
+            KeyCode::Backspace,
+            KeyCode::Space,
+            KeyCode::Char('3'),
+            KeyCode::Left,
+            KeyCode::F(1),
+        ] {
+            let input = KeyInput {
+                key: code,
+                modifiers: Modifiers::default(),
+                is_press: false,
+            };
+            assert_eq!(eng.process_key(&mut Session::new(true), input).sound, None);
+        }
+        for code in [
+            KeyCode::Left,
+            KeyCode::Right,
+            KeyCode::Home,
+            KeyCode::Delete,
+        ] {
+            let out = eng.process_key(
+                &mut Session::new(true),
+                KeyInput {
+                    key: code,
+                    modifiers: Modifiers::default(),
+                    is_press: true,
+                },
+            );
+            assert!(!out.consumed);
+            assert_eq!(out.sound, None);
+        }
         let _ = std::fs::remove_dir_all(dir);
     }
 
@@ -9653,7 +11070,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         // 无「反查」文件：schema.reverse/reverse_path 均空 = 反查不可用
-        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\na\t啊\njd\t就\n").unwrap();
+        std::fs::write(dir.join("main.txt"), "#hufu-dict v1 name=t\na\t啊\njd\t就\n",
+        ).unwrap();
         let mut cfg = hufu_config::Config::default();
         cfg.reverse.scheme = String::new(); // 「（关闭反查）」
         let mut eng = Engine::with_schema_dir(&dir, cfg).unwrap();
@@ -10002,11 +11420,14 @@ mod tests {
         assert_eq!(out2.commit.as_deref(), Some(""), "数字2 选 {{撤回}}");
         assert_eq!(out2.back, 1, "{{撤回}} 回删 1 字（好）");
 
-        // 开关开：码表词条在前，内置 ：/； 追加其后（断言在 session 层
-        //——显示层会把无历史功能词隐藏，与开关无关）
+        // 开关开：码表词条在前，内置 ：/； 追加其后。
+        // 【P2-3 2026-11】无对象功能词已从**引擎候选表**同步剔除（不再只靠
+        // 显示层隐藏），这里预置上屏历史让 {重复上屏}/{撤回} 有对象、可
+        // 保留，才能断言「词条在前」的码表顺序。
         let mut cfg2 = hufu_config::Config::default();
         cfg2.input.semicolon_guide = true;
         let mut eng2 = Engine::with_schema_dir(&dir, cfg2).unwrap();
+        eng2.push_commit_history("好");
         let mut s3 = Session::new(true);
         eng2.process_key(&mut s3, key(';'));
         let texts3: Vec<&str> = s3.candidates.iter().map(|c| c.text.as_str()).collect();
@@ -10042,7 +11463,8 @@ mod tests {
         eng.process_key(&mut s, key('d'));
         let o = eng.process_key(
             &mut s,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("到的"), "capslock=select2 上屏第 2 候选");
         // 空态 capslock（无映射场景）：回退内建（切英文）——先清映射
@@ -10050,7 +11472,8 @@ mod tests {
         let mut s_idle = Session::new(true);
         let o = eng.process_key(
             &mut s_idle,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.commit.is_none(), "空态无映射 capslock 走内建（不吞映射路径）");
         // 【空态解析链判定 2026-10-12 三次】三种配置形态：
@@ -10063,7 +11486,8 @@ mod tests {
         let mut s_follow = Session::new(true);
         let o = eng.process_key(
             &mut s_follow,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none(), "跟随：空态静默消费");
         assert!(!s_follow.caps_lock, "跟随：绝不进锁大写");
@@ -10072,14 +11496,16 @@ mod tests {
         let mut s_cleared = Session::new(true);
         let o = eng.process_key(
             &mut s_cleared,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && s_cleared.caps_lock, "清除=空串：空态照走默认锁大写");
         eng.config.keymap.map_idle.insert("capslock".into(), "select2".into());
         let mut s_idle_bound = Session::new(true);
         let o = eng.process_key(
             &mut s_idle_bound,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none(), "显式空态绑定：静默消费");
         assert!(!s_idle_bound.caps_lock, "显式空态绑定绝不进锁大写");
@@ -10096,7 +11522,8 @@ mod tests {
         eng.process_key(&mut s2, key('d'));
         let o = eng.process_key(
             &mut s2,
-            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("就4"), "select4 越界=首选+4 顶屏");
         assert!(o.consumed, "select4 越界顶屏 consumed");
@@ -10121,7 +11548,8 @@ mod tests {
         let mut s4 = Session::new(true);
         let o = eng.process_key(
             &mut s4,
-            KeyInput { key: KeyCode::F(1), modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::F(1), modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some(""), "F1=undo 空提交");
         assert_eq!(o.back, "再次".chars().count() as u8, "undo back=最新一条");
@@ -10131,7 +11559,8 @@ mod tests {
         let mut s5 = Session::new(true);
         let o = eng.process_key(
             &mut s5,
-            KeyInput { key: KeyCode::Home, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Home, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("重复我"), "home=repeat 回放最新历史（undo 后）");
         // repeat3 倒数第 3 条（栈：第四条→第三条→重复我）
@@ -10140,7 +11569,8 @@ mod tests {
         eng.config.keymap.map.insert("end".into(), "repeat3".into());
         let o = eng.process_key(
             &mut s5,
-            KeyInput { key: KeyCode::End, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::End, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("重复我"), "end=repeat3 = 倒数第 3 条");
         // 【重复上屏×4 2026-11】repeat4 = 倒数第 4 条。注意 undo 已
@@ -10149,7 +11579,8 @@ mod tests {
         eng.config.keymap.map.insert("end".into(), "repeat4".into());
         let o = eng.process_key(
             &mut s5,
-            KeyInput { key: KeyCode::End, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::End, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("重复我"), "end=repeat4 = 倒数第 4 条");
 
@@ -10158,14 +11589,16 @@ mod tests {
         let mut s6 = Session::new(true);
         let o = eng.process_key(
             &mut s6,
-            KeyInput { key: KeyCode::Tab, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Tab, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed, "tab=switch 吞键");
         assert!(!s6.chinese, "切到英文");
         // 英文态映射不触发（keymap 仅中文态）：tab 再按走内建英文路径
         let o = eng.process_key(
             &mut s6,
-            KeyInput { key: KeyCode::Tab, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Tab, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(!o.consumed || o.commit.is_none(), "英文态 tab 不再触发 switch");
 
@@ -10175,7 +11608,9 @@ mod tests {
         let mut s7 = Session::new(true);
         eng.process_key(&mut s7, key('j'));
         eng.process_key(&mut s7, key('d'));
-        let o = eng.process_key(&mut s7, KeyInput { key: KeyCode::CapsLock, modifiers: m, is_press: true });
+        let o = eng.process_key(&mut s7, KeyInput { key: KeyCode::CapsLock, modifiers: m, is_press: true,
+            },
+        );
         assert_ne!(o.commit.as_deref(), Some("到的"), "Shift+capslock 不触发 select2");
 
         // —— clear：编码态清屏 ——
@@ -10185,7 +11620,8 @@ mod tests {
         eng.process_key(&mut s8, key('d'));
         let o = eng.process_key(
             &mut s8,
-            KeyInput { key: KeyCode::Delete, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Delete, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none(), "delete=clear 清屏");
         assert!(s8.raw.is_empty(), "raw 已清");
@@ -10198,7 +11634,8 @@ mod tests {
         eng.process_key(&mut s9, key('d'));
         let o = eng.process_key(
             &mut s9,
-            KeyInput { key: KeyCode::Up, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Up, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed, "up=pageup 路径通");
 
@@ -10239,7 +11676,9 @@ mod tests {
         eng.config.keymap.map_idle.remove("[");
         eng.config.keymap.map.remove("capslock");
         eng.config.keymap.map.insert("capslock".into(), "text:甲".into());
-        let o = eng.process_key(&mut s11, KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true });
+        let o = eng.process_key(&mut s11, KeyInput { key: KeyCode::CapsLock, modifiers: Modifiers::default(), is_press: true,
+            },
+        );
         assert_eq!(o.commit.as_deref(), Some("甲"), "map-only 键空态回落 map（老行为）");
 
         // —— 【Shift 可映射 2026-11】shift 键映射优先于内建切换 ——
@@ -10247,21 +11686,25 @@ mod tests {
         let mut s12 = Session::new(true);
         let o = eng.process_key(
             &mut s12,
-            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("乙"), "shift 映射直出（不切英文）");
         assert!(s12.chinese, "shift 映射生效时不切换中英");
         // Shift+其他键仍是组合（不触发映射）：Shift+j 非映射形态
         let mut m2 = Modifiers::default();
         m2.shift = true;
-        let o = eng.process_key(&mut s12, KeyInput { key: KeyCode::Char('j'), modifiers: m2, is_press: true });
+        let o = eng.process_key(&mut s12, KeyInput { key: KeyCode::Char('j'), modifiers: m2, is_press: true,
+            },
+        );
         assert_ne!(o.commit.as_deref(), Some("乙"), "Shift 组合形态不触发 shift 键映射");
         // 清映射后回落内建单击切换（shift_switch 默认开）
         eng.config.keymap.map.remove("shift");
         let mut s13 = Session::new(true);
         let o = eng.process_key(
             &mut s13,
-            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none(), "shift 无映射回落内建切换");
         assert!(!s13.chinese, "内建单击切英文");
@@ -10272,13 +11715,15 @@ mod tests {
         let mut s14 = Session::new(true);
         let o = eng.process_key(
             &mut s14,
-            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::ShiftLeft, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("丙"), "左 Shift 精确名映射");
         let mut s15 = Session::new(true);
         let o = eng.process_key(
             &mut s15,
-            KeyInput { key: KeyCode::ShiftRight, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::ShiftRight, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none(), "右 Shift 未映射走内建切换");
         assert!(!s15.chinese, "右 Shift 内建切英文（左右互不影响）");
@@ -10288,7 +11733,8 @@ mod tests {
         let mut s16 = Session::new(true);
         let o = eng.process_key(
             &mut s16,
-            KeyInput { key: KeyCode::ShiftRight, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::ShiftRight, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("丁"), "通用名 shift 兜底右 Shift（老配置兼容）");
 
@@ -10300,7 +11746,8 @@ mod tests {
         let mut s17 = Session::new(true);
         let o = eng.process_key(
             &mut s17,
-            KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(!o.consumed && o.commit.is_none(), "escape 映射残留不生效（Esc 不可映射，空态透传）");
         // 编码中 Esc 仍清屏（固定行为不受映射影响）
@@ -10309,7 +11756,8 @@ mod tests {
         eng.process_key(&mut s18, key('d'));
         let o = eng.process_key(
             &mut s18,
-            KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Escape, modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed && o.commit.is_none() && s18.raw.is_empty(), "编码中 Esc 固定清屏");
         eng.config.keymap.map.remove("escape");
@@ -10323,7 +11771,8 @@ mod tests {
         eng.process_key(&mut s19, key('d'));
         let o = eng.process_key(
             &mut s19,
-            KeyInput { key: KeyCode::Numpad('5'), modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Numpad('5'), modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("到的"), "num5=select2 上屏第 2 候选");
         // 主排 5 不受小键盘映射影响：5 默认第 5 候选越界 → 死键/默认
@@ -10337,7 +11786,8 @@ mod tests {
         let mut s19c = Session::new(true);
         let o = eng.process_key(
             &mut s19c,
-            KeyInput { key: KeyCode::Numpad('5'), modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Numpad('5'), modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(!o.consumed && o.commit.is_none(), "未映射 num5 透传零差异");
         // numadd → text:＋（空态直出 + 编码态顶屏＋）
@@ -10345,7 +11795,8 @@ mod tests {
         let mut s20 = Session::new(true);
         let o = eng.process_key(
             &mut s20,
-            KeyInput { key: KeyCode::Numpad('+'), modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Numpad('+'), modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert_eq!(o.commit.as_deref(), Some("＋"), "numadd=text:＋ 空态直出");
         // numenter → switch：小键盘回车也能切中英
@@ -10354,7 +11805,8 @@ mod tests {
         let mut s21 = Session::new(true);
         let o = eng.process_key(
             &mut s21,
-            KeyInput { key: KeyCode::Numpad('\r'), modifiers: Modifiers::default(), is_press: true },
+            KeyInput { key: KeyCode::Numpad('\r'), modifiers: Modifiers::default(), is_press: true,
+            },
         );
         assert!(o.consumed, "numenter=switch 吞键");
         assert!(!s21.chinese, "小键盘回车切英文");
@@ -10455,6 +11907,9 @@ mod tests {
         assert_eq!(o1.commit.as_deref(), Some("·"), "引导域 ;z=· 照常直出");
 
         // ② jd=[就,到的,加] 仅 3 候选 → z 越界=顶屏「就」+z 重开编码段
+        // 【P2-3 2026-11】先置上屏历史：z 菜单（{重复上屏}/{撤回}）要
+        // 有对象才会留在候选表（无对象已被剔除，不再靠显示层假隐藏）。
+        eng.push_commit_history("的");
         let mut s2 = Session::new(true);
         eng.process_key(&mut s2, key('j'));
         eng.process_key(&mut s2, key('d'));
@@ -10606,7 +12061,8 @@ mod tests {
         // 切方案回来仍生效（switch_schema 同口径合并）
         let schema2 = root.join("码表").join("方案二");
         std::fs::create_dir_all(&schema2).unwrap();
-        std::fs::write(schema2.join("main.txt"), "#hufu-dict v1 name=t2\nsjh\t数据二\n").unwrap();
+        std::fs::write(schema2.join("main.txt"), "#hufu-dict v1 name=t2\nsjh\t数据二\n",
+        ).unwrap();
         eng.switch_schema("方案二").unwrap();
         let mut s3 = Session::new(true);
         for c in "sjh".chars() {
@@ -10620,5 +12076,455 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // ════════════════════════════════════════════════════════════════
+    // 【批次2 2026-11】P1-1/P1-2 简繁转换路径收口 + P2-1/P2-3/P2-6
+    // ════════════════════════════════════════════════════════════════
+
+    /// 简繁转换夹具：ST/TS 双向表 + 简体码表 + 反查表 + ` 超集副表。
+    /// 返回 (数据根目录, 方案目录)——Engine::with_schema_dir 取
+    /// 方案目录的 parent 作 data_dir，转换词典按 data_dir/转换词典 装。
+    fn opencc_paths_fixture(tag: &str) -> (std::path::PathBuf, std::path::PathBuf) {
+        let root = std::env::temp_dir().join(format!(
+            "hufu-eng-ocp-{tag}-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let schema = root.join("schema");
+        std::fs::create_dir_all(&schema).unwrap();
+        let cd = root.join("转换词典");
+        std::fs::create_dir_all(&cd).unwrap();
+        std::fs::write(
+            schema.join("main.txt"),
+            "#hufu-dict v1 name=t\nh\t后\nhq\t后来\nmma\t我们\n",
+        )
+        .unwrap();
+        // 反查：码 → 词（简体词，转换后才看得出效果）
+        std::fs::write(schema.join("反查.txt"), "后\tld\n后来\tlh\n").unwrap();
+        // ` 前缀超集副表（内容识别：全部行编码带 `）
+        std::fs::write(schema.join("超集码表.txt"), "`aaaa\t后\n").unwrap();
+        std::fs::write(cd.join("STPhrases.txt"), "后来\t後來\n").unwrap();
+        std::fs::write(
+            cd.join("STCharacters.txt"),
+            "后\t後\n来\t來\n们\t們\n")
+        .unwrap();
+        std::fs::write(cd.join("TSPhrases.txt"), "後來\t后来\n").unwrap();
+        std::fs::write(
+            cd.join("TSCharacters.txt"),
+            "後\t后\n來\t来\n們\t们\n")
+        .unwrap();
+        (root, schema)
+    }
+
+    /// 【P1-2】繁→简方向真正生效：enabled=true + to_traditional=false 时
+    /// 码表候选按 TS 表转简体（旧实现应用门硬绑 to_traditional，t2s 只装
+    /// 表不应用 = 用户报的「繁→简不生效」）。
+    #[test]
+    fn opencc_t2s_direction_applies() {
+        let (root, schema) = opencc_paths_fixture("t2s");
+        // 繁体码表（模拟用户装了繁体词条）
+        std::fs::write(
+            schema.join("main.txt"),
+            "#hufu-dict v1 name=t\nh\t後\nhq\t後來\n",
+        )
+        .unwrap();
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = false; // 繁→简
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+
+        // 单字：後 → 后
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('h'));
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "后"), "繁→简单字应生效: {texts:?}");
+        assert!(!texts.iter().any(|t| t == "後"), "繁字应被转换: {texts:?}");
+
+        // 词组：後來 → 后来（TSPhrases 优先于单字表）
+        let mut s2 = Session::new(true);
+        eng.process_key(&mut s2, key('h'));
+        eng.process_key(&mut s2, key('q'));
+        let texts2: Vec<String> = s2.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts2.iter().any(|t| t == "后来"), "繁→简词组应生效: {texts2:?}");
+
+        // 方向热切重载：同一引擎翻向简→繁，装载门按新方向重载 ST 表
+        let (root2, schema2) = opencc_paths_fixture("t2s-reload");
+        let mut cfg2 = hufu_config::Config::default();
+        cfg2.opencc.enabled = true;
+        cfg2.opencc.to_traditional = false;
+        let mut eng2 = Engine::with_schema_dir(&schema2, cfg2).unwrap();
+        let mut s3 = Session::new(true);
+        eng2.process_key(&mut s3, key('h'));
+        assert!(
+            s3.candidates.iter().any(|c| c.text == "后"),
+            "繁→简方向不误转简体: {:?}",
+            s3.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
+        eng2.config.opencc.to_traditional = true;
+        let mut s4 = Session::new(true);
+        eng2.process_key(&mut s4, key('h'));
+        let texts4: Vec<String> = s4.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts4.iter().any(|t| t == "後"), "方向热切后应按 ST 表重载: {texts4:?}");
+
+        let _ = std::fs::remove_dir_all(&root);
+        let _ = std::fs::remove_dir_all(&root2);
+    }
+
+    /// 【P1-2】转换词典缺 TS 表（发行包只带 ST 的常见形态）：繁→简方向
+    /// 静默不转换（保持原字、不 panic、不弹错），只记诊断日志。
+    #[test]
+    fn opencc_t2s_missing_table_silent() {
+        let (root, schema) = opencc_paths_fixture("t2s-missing");
+        std::fs::remove_file(root.join("转换词典").join("TSPhrases.txt")).unwrap();
+        std::fs::remove_file(root.join("转换词典").join("TSCharacters.txt")).unwrap();
+        std::fs::write(
+            schema.join("main.txt"),
+            "#hufu-dict v1 name=t\nh\t後\n")
+        .unwrap();
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = false;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('h'));
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert_eq!(
+            texts.first().map(String::as_str),
+            Some("後"),
+            "缺 TS 表 → 静默保持原字: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 整句 mock：任意 raw 都返回 exact 命中「后来」（score -7.7，高于
+    /// 短语真词地板 -12）。用于固定「整句相关路径不做简繁转换」。
+    struct SimpSentenceDec;
+    impl SentenceDecoder for SimpSentenceDec {
+        fn decode_rich(&self, raw: &str) -> std::sync::Arc<SentenceDecode> {
+            std::sync::Arc::new(SentenceDecode {
+                hits: vec![SentenceHit {
+                    text: "后来".into(),
+                    score: -7.7,
+                    confidence: -1.0,
+                    max_rank: 1,
+                    sum_rank: 1,
+                    exact: true,
+                    word_ends: Vec::new(),
+                    segmented: raw.to_string(),
+                    partial: false,
+                    implicit2: false,
+                }],
+                truncated: false,
+                early_hits: Vec::new(),
+                early_truncated: false,
+            })
+        }
+    }
+
+    /// 【P1-1·设计固定】整句解码候选**不做**简繁转换——用户拍板「一些
+    /// 功能我就是要整句里不生效的，比如简繁转换，这是对的」。本用例把
+    /// 行为钉死：opencc.enabled + to_traditional 同时开，整句候选仍是
+    /// 原字（简体），防止后人「顺手补转换」。
+    #[test]
+    fn opencc_sentence_candidates_keep_original() {
+        let (root, schema) = opencc_paths_fixture("sentence");
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        cfg.sentence.enabled = true;
+        cfg.sentence.auto_enable = false; // decoder 在场即激活（不依赖方案名）
+        cfg.sentence.early_commit = false; // 排除提前上屏，专注解码候选
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        eng.set_sentence_decoder(Some(std::sync::Arc::new(SimpSentenceDec)));
+        assert!(eng.sentence_active(), "整句模式应生效");
+        // 5 键 > 最大码长 4 → 整句接管
+        let mut s = Session::new(true);
+        for ch in "hhhhh".chars() {
+            eng.process_key(&mut s, key(ch));
+        }
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(
+            texts.iter().any(|t| t == "后来"),
+            "整句候选保持原字: {texts:?}"
+        );
+        assert!(
+            !texts.iter().any(|t| t == "後來"),
+            "整句候选不得被转繁（设计如此，勿修）: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P1-1·设计固定】整句短语合并（码表域 ngram 现切短语）同样不转换；
+    /// 同一屏内码表域候选照常转繁——两条通道口径不同是刻意的。
+    #[test]
+    fn opencc_phrase_merge_keeps_original() {
+        let (root, schema) = opencc_paths_fixture("phrase");
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        cfg.sentence.enabled = true;
+        cfg.sentence.auto_enable = false;
+        cfg.sentence.early_commit = false;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        eng.set_sentence_decoder(Some(std::sync::Arc::new(SimpSentenceDec)));
+        // hq：码表精确候选 + 整句短语合并（raw≤4 无锁 = 非整句接管路径）
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('h'));
+        eng.process_key(&mut s, key('q'));
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "後來"), "码表域候选照常转繁: {texts:?}");
+        assert!(
+            texts.iter().any(|t| t == "后来"),
+            "整句短语合并候选保持原字: {texts:?}"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P1-1】` 超集码表候选（码表域单字，非整句）应转换。
+    #[test]
+    fn opencc_super_dict_converted() {
+        let (root, schema) = opencc_paths_fixture("super");
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        assert!(!eng.schema.super_dict.is_empty(), "超集副表应装载");
+        let mut s = Session::new(true);
+        s.raw = "`aaaa".into();
+        eng.refresh_candidates(&mut s);
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "後"), "超集候选应转换: {texts:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P1-1】通配查询候选（码表词条）应转换。
+    #[test]
+    fn opencc_wildcard_converted() {
+        let (root, schema) = opencc_paths_fixture("wildcard");
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        cfg.input.wildcard_enabled = true;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        assert!(eng.wildcard_active(), "通配应可用");
+        let mut s = Session::new(true);
+        s.raw = format!("h{}", eng.config.input.wildcard_char);
+        eng.refresh_candidates(&mut s);
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "後來"), "通配候选应转换: {texts:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P1-1】反查候选（词文本，非整句）应转换。
+    #[test]
+    fn opencc_reverse_candidates_converted() {
+        let (root, schema) = opencc_paths_fixture("reverse");
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        let mut s = Session::new(true);
+        s.mode = InputMode::Reverse;
+        s.raw = "lh".into();
+        eng.refresh_candidates(&mut s);
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "後來"), "反查候选应转换: {texts:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P1-1】满码长唯一自动上屏：提交的是转换后文本（候选已转换，
+    /// 自动上屏从候选取文本）。
+    #[test]
+    fn opencc_leaf_unique_auto_commit_converted() {
+        let (root, schema) = opencc_paths_fixture("leaf");
+        std::fs::write(
+            schema.join("main.txt"),
+            "#hufu-dict v1 name=t\nqqqq\t后\n")
+        .unwrap();
+        let mut cfg = hufu_config::Config::default();
+        cfg.opencc.enabled = true;
+        cfg.opencc.to_traditional = true;
+        cfg.input.auto_select_unique = true;
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+        let mut s = Session::new(true);
+        let mut out = None;
+        for ch in "qqqq".chars() {
+            out = Some(eng.process_key(&mut s, key(ch)));
+        }
+        assert_eq!(
+            out.unwrap().commit.as_deref(),
+            Some("後"),
+            "满码唯一自动上屏应走转换后文本"
+        );
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P2-1】pending-dot 与「`.` 起段编码」解耦：空态 `.` 是编码起段
+    ///（.zd 类快符码可达），数字后 `.` 才是 pending-dot（数字态句号规则
+    /// 优先）。旧实现两态都用 raw=="." 判定 → `.zd` 永远打不出。
+    #[test]
+    fn dot_session_flag_separates_code_start() {
+        let root = std::env::temp_dir().join(format!("hufu-eng-dot2-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let schema = root.join("schema");
+        std::fs::create_dir_all(&schema).unwrap();
+        std::fs::write(schema.join("main.txt"), "#hufu-dict v1 name=t\n.zd\t·\n").unwrap();
+        let mut cfg = hufu_config::Config::default();
+        // `.` 进编码字母表（快符表 . 开头编码的真实形态）
+        cfg.input.alphabet = format!(".{}", cfg.input.alphabet);
+        let mut eng = Engine::with_schema_dir(&schema, cfg).unwrap();
+
+        // ① 空态 `.` = 编码起段
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('.'));
+        assert_eq!(s.raw, ".");
+        assert!(!s.dot_session, "编码起段不得标成 pending-dot");
+        let o = eng.process_key(&mut s, key('z'));
+        assert!(o.commit.is_none(), "编码起段续打不落点: {:?}", o.commit);
+        assert_eq!(s.raw, ".z", "编码起段可续打（旧实现被哨兵吞掉）");
+        eng.process_key(&mut s, key('d'));
+        assert_eq!(s.raw, ".zd");
+        let texts: Vec<String> = s.candidates.iter().map(|c| c.text.clone()).collect();
+        assert!(texts.iter().any(|t| t == "·"), ".zd 快符码可达: {texts:?}");
+
+        // ② 数字后 `.` 仍是 pending-dot（数字态句号规则优先）
+        let mut s2 = Session::new(true);
+        eng.process_key(&mut s2, key('1'));
+        eng.process_key(&mut s2, key('.'));
+        assert_eq!(s2.raw, ".");
+        assert!(s2.dot_session, "数字后点 = pending-dot");
+        let o2 = eng.process_key(&mut s2, key('z'));
+        assert_eq!(
+            o2.commit.as_deref(),
+            Some("."),
+            "pending flush 半角点: {:?}",
+            o2.commit
+        );
+        assert_eq!(s2.raw, "z", "flush 后本键继续正常处理");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P2-3·lead review 2026-11】无对象功能词（{重复上屏} 无历史 /
+    /// {撤回} 无历史）**不进候选表**：显示层与引擎候选表同步剔除 →
+    /// 空格/数字根本选不到它（不会提交空串，也不会把键交还宿主）。
+    /// 交还在组段态是错的：TestDown 已预吞（dispatch: composing=>true），
+    /// 信任 TestDown 的宿主会丢键、不信任的会把空格/数字插进文档。
+    /// 空选择后空格走通用空码路径 = consumed（无字符进文档、无空 commit）。
+    #[test]
+    fn no_object_function_word_not_selectable() {
+        let root = std::env::temp_dir().join(format!("hufu-eng-fw-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let schema = root.join("schema");
+        std::fs::create_dir_all(&schema).unwrap();
+        std::fs::write(
+            schema.join("main.txt"),
+            "#hufu-dict v1 name=t\na\t{重复上屏}\nab\t{撤回}\nac\t{繁简}\n",
+        )
+        .unwrap();
+        let mut eng = Engine::with_schema_dir(&schema, hufu_config::Config::default()).unwrap();
+
+        // ① {重复上屏} 无上屏历史：候选表为空（显示层过滤），空格 no-op
+        let mut s = Session::new(true);
+        eng.process_key(&mut s, key('a'));
+        assert!(
+            s.candidates.is_empty(),
+            "无对象功能词不进候选表: {:?}",
+            s.candidates.iter().map(|c| c.text.clone()).collect::<Vec<_>>()
+        );
+        let o = eng.process_key(&mut s, key(' '));
+        assert!(o.commit.is_none(), "空格不提交空串: {:?}", o.commit);
+        assert!(o.consumed, "空格保持吞键的 no-op（不 passthrough）: {o:?}");
+
+        // ② 有历史：候选保留（显示=回放内容），空格照常上屏
+        eng.push_commit_history("甲");
+        let mut s2 = Session::new(true);
+        eng.process_key(&mut s2, key('a'));
+        assert_eq!(s2.candidates.len(), 1, "有对象时保留候选");
+        assert_eq!(s2.candidates[0].text, "{重复上屏}");
+        let o2 = eng.process_key(&mut s2, key(' '));
+        assert_eq!(o2.commit.as_deref(), Some("甲"), "有历史照常回放: {:?}", o2.commit);
+
+        // ③ {撤回} 无历史：同样不可选（历史清空后）
+        eng.commit_history.clear();
+        eng.last_commit.clear();
+        let mut s3 = Session::new(true);
+        eng.process_key(&mut s3, key('a'));
+        eng.process_key(&mut s3, key('b'));
+        assert!(s3.candidates.is_empty(), "{{撤回}} 无历史不进候选表");
+        let o3 = eng.process_key(&mut s3, key(' '));
+        assert!(
+            o3.commit.is_none() && o3.consumed,
+            "{{撤回}} 无历史：吞键 no-op: {o3:?}"
+        );
+
+        // ④ {繁简}（有显示文本）保留，空格仍吞键并翻转开关
+        let before = eng.config.opencc.enabled;
+        let mut s4 = Session::new(true);
+        eng.process_key(&mut s4, key('a'));
+        eng.process_key(&mut s4, key('c'));
+        assert_eq!(s4.candidates.len(), 1, "{{繁简}} 有显示文本 → 保留候选");
+        let o4 = eng.process_key(&mut s4, key(' '));
+        assert!(o4.consumed, "{{繁简}} 开关动作应吞键: {o4:?}");
+        assert_ne!(eng.config.opencc.enabled, before, "{{繁简}} 应翻转开关");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// 【P2-3】引擎候选表与显示表一一对应：混合列表里隐藏项被剔除后，
+    /// 空格提交的是用户看到的第一项（不再按未过滤下标选到隐藏功能词）。
+    #[test]
+    fn pruned_function_word_keeps_display_index_aligned() {
+        let (mut e, _dir) = test_engine("p23-prune");
+        let mut s = Session::new(true);
+        s.raw = "abc".into();
+        s.candidates = ["{重复上屏}", "甲", "乙"]
+            .iter()
+            .map(|t| Candidate::new(*t, "abc", CandidateKind::Dict))
+            .collect();
+        // 与 refresh_candidates 尾部剔除同口径
+        s.candidates.retain(|c| e.display_candidate(c).is_some());
+        assert_eq!(
+            s.candidates
+                .iter()
+                .map(|c| c.text.clone())
+                .collect::<Vec<_>>(),
+            vec!["甲".to_string(), "乙".to_string()],
+            "隐藏项被剔除"
+        );
+        let o = e.select_first(&mut s);
+        assert_eq!(
+            o.commit.as_deref(),
+            Some("甲"),
+            "空格=屏幕第一项: {:?}",
+            o.commit
+        );
+    }
+
+    /// 【P2-6】选中项不可显示（{重复上屏} 无历史）→ 跳过该项、高亮落到
+    /// 本页首个可见项，候选窗不消失；只有当前页整页无可见项才 None。
+    #[test]
+    fn candidate_menu_skips_undisplayable_selected() {
+        let (mut e, _dir) = test_engine("candidate-menu-p26");
+        e.config.candidates.page_size = 3;
+        let mut s = Session::new(true);
+        s.raw = "abc".into();
+        s.candidates = ["{重复上屏}", "甲", "乙"]
+            .iter()
+            .map(|t| Candidate::new(*t, "a", CandidateKind::Sentence))
+            .collect();
+        s.selected = 0; // 选中不可显示项
+        let m = e
+            .candidate_menu(&s)
+            .expect("选中不可显示时候选窗不消失（P2-6）");
+        assert_eq!(m.texts, vec!["甲".to_string(), "乙".to_string()]);
+        assert_eq!(m.selected, 0, "高亮回退本页首个可见项");
+
+        // 当前页整页不可显示 → 才没有候选窗
+        s.candidates = ["{重复上屏}", "{撤回}", "{重复上屏2}"]
+            .iter()
+            .map(|t| Candidate::new(*t, "a", CandidateKind::Sentence))
+            .collect();
+        s.selected = 0;
+        assert!(e.candidate_menu(&s).is_none(), "整页无可见项才 None");
     }
 }

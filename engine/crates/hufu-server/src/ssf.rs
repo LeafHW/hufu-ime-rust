@@ -48,6 +48,8 @@ pub struct SsfSkinEntry {
     pub preview: bool,
     /// skin.ini 坏字段降级提示（虎娘「尽力加载」口径）。
     pub warnings: Vec<String>,
+    // 【死代码清扫 2026-10-26 审计】fp 字段写不读已删（编译器证实，
+    // settings-ui 亦不消费）。
 }
 
 /// 缓存清单：definition + 源指纹 + 源文件快照（size/mtime 命中判定）。
@@ -216,6 +218,41 @@ fn fail_clear(src: &Path) {
     }
 }
 
+/// 递归清理缓存目录：只保留 `kept`（相对路径、`/` 分隔）列出的文件与
+/// manifest；目录若是任一保留条目的祖先则保留并递归，否则整棵删除。
+/// 与解包逻辑同源：kept 由 `safe_rel_path` 产出，故不含 `..`/盘符。
+fn cleanup_stale_cache(cache_dir: &Path, kept: &[String]) {
+    fn walk(dir: &Path, rel_dir: &str, kept: &[String]) {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            return;
+        };
+        for e in rd.flatten() {
+            let p = e.path();
+            let name = e.file_name().to_string_lossy().to_string();
+            let rel = if rel_dir.is_empty() {
+                name
+            } else {
+                format!("{rel_dir}/{name}")
+            };
+            if p.is_dir() {
+                let prefix = format!("{rel}/");
+                // 只有「某个保留文件在这个目录之下」才保留该目录
+                if kept.iter().any(|k| k.starts_with(&prefix)) {
+                    walk(&p, &rel, kept);
+                } else {
+                    let _ = std::fs::remove_dir_all(&p);
+                }
+            } else {
+                if rel == MANIFEST_FILE || kept.iter().any(|k| *k == rel) {
+                    continue;
+                }
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    }
+    walk(cache_dir, "", kept);
+}
+
 fn used_images_ok(cache_dir: &Path, def: &hufu_skin::ssf::SsfDefinition) -> bool {
     def.schemes
         .used_images()
@@ -236,25 +273,56 @@ fn source_for(data_dir: &Path, id: &str) -> Option<std::path::PathBuf> {
     ssf.is_file().then_some(ssf)
 }
 
+/// 【流畅度二批 2026-11-07】bundle 进程内缓存：皮肤 op 每 2.5s 轮询
+/// 都要 bundle_for——旧实现命中 manifest 也得读盘+parse+逐图 stat
+///（0.3-2ms 且在 Host 锁内）。缓存键=源 (size,mtime)（源被覆盖/删除/
+/// 重导入时 mtime 必变，天然自愈无需显式失效），命中零读盘；缓存目录
+/// 被手删时 fallthrough 重走盘路径自愈。Arc 共享 definition 免深拷。
+static BUNDLE_MEM: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<String, (u64, u64, std::sync::Arc<SsfBundle>)>>,
+> = std::sync::OnceLock::new();
+fn bundle_mem(
+) -> &'static std::sync::Mutex<std::collections::HashMap<String, (u64, u64, std::sync::Arc<SsfBundle>)>>
+{
+    BUNDLE_MEM.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
 /// 取皮肤（缓存优先）。源未变且 manifest+used_images 齐 → 直接用缓存；
 /// 源变了 → 重解包；源文件缺失但缓存完整 → 降级用缓存（设计稿降级
 /// 矩阵「运行中被删→缓存继续用」；启动期回退由 host.heal_ssf_skin_config
 /// 负责，不走这里）。
-pub fn bundle_for(data_dir: &Path, id: &str) -> Result<SsfBundle, String> {
+pub fn bundle_for(data_dir: &Path, id: &str) -> Result<std::sync::Arc<SsfBundle>, String> {
     if !valid_id(id) {
         return Err(format!("皮肤 id 非法: {id:?}"));
+    }
+    // 【流畅度二批 2026-11-07】内存缓存快路径：源 (size,mtime) 未变且
+    // 缓存目录仍在 → 零读盘零 parse 直接回（只付 1 次 stat）。源缺失
+    // （被删）不走缓存（下面降级分支处理）。
+    let src_meta = source_for(data_dir, id).and_then(|src| {
+        std::fs::metadata(&src)
+            .ok()
+            .map(|m| (m.len(), mtime_nanos_of(&m)))
+    });
+    if let Some((size, mtime)) = src_meta.as_ref() {
+        if let Ok(map) = bundle_mem().lock() {
+            if let Some((s, t, arc)) = map.get(id) {
+                if *s == *size && *t == *mtime && arc.cache_dir.is_dir() {
+                    return Ok(std::sync::Arc::clone(arc));
+                }
+            }
+        }
     }
     let Some(src) = source_for(data_dir, id) else {
         // 源缺失：缓存降级（无 source 校验——能凑合渲染就行）
         let cache_dir = ssf_cache_root(data_dir).join(id);
         if let Some(man) = read_manifest(&cache_dir) {
             if used_images_ok(&cache_dir, &man.definition) {
-                return Ok(SsfBundle {
+                return Ok(std::sync::Arc::new(SsfBundle {
                     id: id.to_string(),
                     cache_dir,
                     def: man.definition,
                     fp: man.fp,
-                });
+                }));
             }
         }
         return Err(format!("皮肤文件不存在: {id}"));
@@ -268,12 +336,16 @@ pub fn bundle_for(data_dir: &Path, id: &str) -> Result<SsfBundle, String> {
                     && man.source.mtime == mtime
                     && used_images_ok(&cache_dir, &man.definition)
                 {
-                    return Ok(SsfBundle {
+                    let arc = std::sync::Arc::new(SsfBundle {
                         id: id.to_string(),
                         cache_dir,
                         def: man.definition,
                         fp: man.fp,
                     });
+                    if let Ok(mut map) = bundle_mem().lock() {
+                        map.insert(id.to_string(), (size, mtime, std::sync::Arc::clone(&arc)));
+                    }
+                    return Ok(arc);
                 }
             }
             // 负缓存命中（源未变且上次解包失败）→ 直接报上次的错，
@@ -281,18 +353,23 @@ pub fn bundle_for(data_dir: &Path, id: &str) -> Result<SsfBundle, String> {
             if let Some(e) = fail_cached(&src, size, mtime) {
                 return Err(e);
             }
-            unbundle(data_dir, &src)
+            let b = unbundle(data_dir, &src)?;
+            let arc = std::sync::Arc::new(b);
+            if let Ok(mut map) = bundle_mem().lock() {
+                map.insert(id.to_string(), (size, mtime, std::sync::Arc::clone(&arc)));
+            }
+            Ok(arc)
         }
         Err(_) => {
             // 源缺失：缓存降级（无 source 校验——能凑合渲染就行）
             if let Some(man) = read_manifest(&cache_dir) {
                 if used_images_ok(&cache_dir, &man.definition) {
-                    return Ok(SsfBundle {
+                    return Ok(std::sync::Arc::new(SsfBundle {
                         id: id.to_string(),
                         cache_dir,
                         def: man.definition,
                         fp: man.fp,
-                    });
+                    }));
                 }
             }
             Err(format!("皮肤文件不存在: {}", src.display()))
@@ -351,25 +428,14 @@ fn unbundle_bytes(
         std::fs::write(&dest, data).map_err(|e| format!("缓存写入失败（{name}）: {e}"))?;
         kept.push(rel.to_string_lossy().replace('\\', "/"));
     }
-    // 新条目集之外的旧缓存清理（换版本防残留；manifest 马上重写故跳过）
-    if let Ok(rd) = std::fs::read_dir(&cache_dir) {
-        for e in rd.flatten() {
-            let p = e.path();
-            let rel = p
-                .strip_prefix(&cache_dir)
-                .unwrap_or(&p)
-                .to_string_lossy()
-                .replace('\\', "/");
-            if rel == MANIFEST_FILE || kept.iter().any(|k| *k == rel) {
-                continue;
-            }
-            if p.is_dir() {
-                let _ = std::fs::remove_dir_all(&p);
-            } else {
-                let _ = std::fs::remove_file(&p);
-            }
-        }
-    }
+    // 新条目集之外的旧缓存清理（换版本防残留；manifest 马上重写故跳过）。
+    // 【P0-3 2026-11-04】旧实现只比对 read_dir 的**顶层名字**：kept 里存的是
+    // `images/bg.png` 这类相对路径，顶层看到的是 `images` 目录名，二者永不
+    // 相等 → 带子目录的皮肤每次解包都把 images 整棵删掉；下一轮
+    // used_images_ok 看到图片没了 → 再次解包（每次加载重解，且渲染缺图）。
+    // 现按「文件相对路径精确匹配 + 目录是任一保留条目的祖先」判定，并递归
+    // 清理保留子目录里的旧版本残留文件。
+    cleanup_stale_cache(&cache_dir, &kept);
     let fp = source_fp(bytes);
     let man = Manifest {
         fp: fp.clone(),
@@ -429,7 +495,7 @@ pub fn list_ssf(data_dir: &Path) -> Vec<SsfSkinEntry> {
                 error: None,
                 preview: thumb_source(&b.def).is_some(),
                 warnings: b.def.warnings.clone(),
-                id: b.id,
+                id: b.id.clone(),
             }),
             Err(e) => out.push(SsfSkinEntry {
                 name: id.clone(),
@@ -506,7 +572,11 @@ pub fn import_ssf(
     let p = dir.join(&fname);
     // 新导入是显式用户动作：清负缓存，强制真解一遍
     fail_clear(&p);
-    std::fs::write(&p, bytes).map_err(|e| format!("写入失败: {e}"))?;
+    // 【防回归修复(08-reg P3-3) 2026-11-07】tmp+rename 原子替换：直写
+    // 期间并发的 select 同 id 真解会撞半截 zip→一次 400+瞬时负缓存。
+    let tmp = dir.join(format!("{fname}.tmp"));
+    std::fs::write(&tmp, bytes).map_err(|e| format!("写入失败: {e}"))?;
+    std::fs::rename(&tmp, &p).map_err(|e| format!("落盘失败: {e}"))?;
     let b = unbundle(data_dir, &p)?;
     Ok((b.id, b.def.warnings.clone()))
 }
@@ -569,7 +639,7 @@ pub fn image_file(data_dir: &Path, id: &str, f: &str) -> Option<PathBuf> {
 pub fn mock_meta(data_dir: &Path, id: &str, horizontal: bool) -> Result<serde_json::Value, String> {
     let b = bundle_for(data_dir, id)?;
     let d = &b.def;
-    let ov = SsfOverrides::load(&b.cache_dir);
+    let ov = SsfOverrides::load_cached(&b.cache_dir);
     let horizontal = ov.horizontal.unwrap_or(horizontal);
     let lay = d
         .schemes
@@ -660,6 +730,10 @@ pub struct SsfOverrides {
     /// 决定，此值整体挪动候选区起点补视觉缝隙。None=0（皮肤原布局）。
     /// DLL 侧换算：布局源域偏移 = 像素/缩放比，钳 ±500 后叠加。
     pub cand_y: Option<f32>,
+    /// 【编码内联 2026-11-05】编码是否内联到应用文本流（与 JSON 皮肤
+    /// layout.inline_preedit 同语义，DLL tsf.rs 同键消费）。false=编码
+    /// 只在候选窗编码行显示。None=内联（历史默认，DLL 缺省 true）。
+    pub inline_preedit: Option<bool>,
     /// 【挂件随独立皮肤 2026-10-16】挂件配置快照（矢量皮肤 overlay 节
     /// 整棵：enabled/image/proc/布局）。None=无挂件。payload 注入顶层
     /// overlay——DLL parse_cfg 同键读取，零新消费代码。
@@ -681,6 +755,40 @@ impl SsfOverrides {
             Ok(s) => serde_json::from_str(&s).unwrap_or_default(),
             Err(_) => Self::default(),
         }
+    }
+
+    /// 【流畅度二批 2026-11-07】mtime 缓存版 load：皮肤 op/预览等周期
+    /// 路径用（只付 1 次 stat；命中零读盘零 parse）。写侧（save/
+    /// tmp+rename）mtime 必变 → 天然失效，无需显式清理。
+    pub fn load_cached(cache_dir: &Path) -> Self {
+        static OV_MEM: std::sync::OnceLock<
+            std::sync::Mutex<std::collections::HashMap<std::path::PathBuf, (u64, u64, SsfOverrides)>>,
+        > = std::sync::OnceLock::new();
+        let ov_mem = || {
+            OV_MEM.get_or_init(|| {
+                std::sync::Mutex::new(std::collections::HashMap::new())
+            })
+        };
+        let p = cache_dir.join(OVERRIDES_FILE);
+        let meta = std::fs::metadata(&p)
+            .ok()
+            .map(|m| (m.len(), mtime_nanos_of(&m)));
+        if let Some((size, mtime)) = meta.as_ref() {
+            if let Ok(map) = ov_mem().lock() {
+                if let Some((s, t, ov)) = map.get(&p) {
+                    if *s == *size && *t == *mtime {
+                        return ov.clone();
+                    }
+                }
+            }
+        }
+        let ov = Self::load(cache_dir);
+        if let Some((size, mtime)) = meta {
+            if let Ok(mut map) = ov_mem().lock() {
+                map.insert(p, (size, mtime, ov.clone()));
+            }
+        }
+        ov
     }
 
     pub fn save(&self, cache_dir: &Path) -> Result<(), String> {
@@ -739,7 +847,9 @@ pub fn skin_payload(data_dir: &Path, id: &str) -> Result<(serde_json::Value, Str
     // layout 注入 font_point/font_face/horizontal/show_index——DLL 侧
     // 读取路径（layout_f / horizontal_early / show_index）与 JSON 皮肤
     // 同键，零新消费代码。None 字段不注入（皮肤原值/默认值生效）。
-    let ov = SsfOverrides::load(&b.cache_dir);
+    // 【流畅度二批 2026-11-07】周期路径（皮肤 op 每 2.5s）换 mtime
+    // 缓存版：命中零读盘。
+    let ov = SsfOverrides::load_cached(&b.cache_dir);
     let code_color = ov.code_color.clone().unwrap_or_else(|| argb_to_rgba_hex(d.display.code_color));
     let first_color = ov.first_color.clone().unwrap_or_else(|| argb_to_rgba_hex(d.display.first_color));
     let text_color = ov.text_color.clone().unwrap_or_else(|| argb_to_rgba_hex(d.display.text_color));
@@ -787,6 +897,12 @@ pub fn skin_payload(data_dir: &Path, id: &str) -> Result<(serde_json::Value, Str
     // 那里有 scale），layout.cand_y 与 font_point 等同通道。
     if let Some(y) = ov.cand_y {
         layout.insert("cand_y".into(), serde_json::json!(y));
+    }
+    // 【编码内联 2026-11-05】投影进 layout.inline_preedit——DLL
+    // pointer("/skin/layout/inline_preedit") 同键命中，零新消费代码；
+    // 缺省不写键=保持历史内联默认。
+    if let Some(ip) = ov.inline_preedit {
+        layout.insert("inline_preedit".into(), serde_json::json!(ip));
     }
     let mut sv = serde_json::json!({
         "kind": "ssf",
@@ -993,7 +1109,7 @@ mod tests {
         let data = tmp_data_dir("rehash");
         let zip = sample_zip();
         let (id, _) = import_ssf(&data, &zip, None).unwrap();
-        let fp0 = bundle_for(&data, &id).unwrap().fp;
+        let fp0 = bundle_for(&data, &id).unwrap().fp.clone();
         // 重写一个内容不同的包（同名覆盖）→ 指纹必须变
         let png2 = [9u8, 9, 9, 9];
         let zip2 = build_zip(&[
@@ -1002,7 +1118,7 @@ mod tests {
         ]);
         // 手动隔开 mtime（NTFS 100ns 粒度下连写可能同戳——改字节确保 sha 变）
         std::fs::write(ssf_skins_dir(&data).join(format!("{id}.ssf")), &zip2).unwrap();
-        let fp1 = bundle_for(&data, &id).unwrap().fp;
+        let fp1 = bundle_for(&data, &id).unwrap().fp.clone();
         assert_ne!(fp0, fp1, "内容变化 → sha 指纹变化");
         let _ = std::fs::remove_dir_all(&data);
     }
@@ -1151,5 +1267,57 @@ mod tests {
         assert!(a.starts_with("3-") && a.len() == 18, "size-16hex: {a}");
         assert_ne!(a, b);
         assert_eq!(a, source_fp(b"abc"), "确定性");
+    }
+
+    /// 【P0-3 2026-11-04】带子目录的 .ssf：二次加载不重解包，子目录图片
+    /// 不被清；重解包时只清理非保留条目（旧版本残留 / 整个旧目录）。
+    #[test]
+    fn subdir_cache_survives_reload_and_stale_files_removed() {
+        const INI_SUBDIR: &str = "\u{feff}[General]\r\nskin_name=子目录皮\r\nskin_author=虎符测试\r\npreview_comp=preview.png\r\n\
+            [Display]\r\nfont_size=16\r\nfont_ch=微软雅黑\r\nfont_en=Segoe UI\r\n\
+            [Scheme_H1]\r\npic=images/panel.png\r\nlayout_horizontal=0,90,90\r\nlayout_vertical=0,0,0\r\n\
+            pinyin_marge=8,8,20,20\r\nzhongwen_marge=6,6,18,18\r\n";
+        let data = tmp_data_dir("subdir");
+        let png = [0x89u8, b'P', b'N', b'G', 7, 7, 7];
+        let zip = build_zip(&[
+            ("skin.ini", INI_SUBDIR.as_bytes()),
+            ("images/panel.png", &png),
+        ]);
+        let (id, _) = import_ssf(&data, &zip, Some("子目录皮.ssf")).expect("导入成功");
+        assert_eq!(id, "子目录皮");
+        let cache = ssf_cache_root(&data).join(&id);
+        assert!(
+            cache.join("images").join("panel.png").is_file(),
+            "子目录图片必须落盘（旧版清理会误删整棵 images）"
+        );
+        // 二次取用：缓存命中（不重解包 → 不走清理），图片仍在。
+        let b = bundle_for(&data, &id).expect("缓存取用");
+        assert!(b.cache_dir.join("images").join("panel.png").is_file());
+
+        // 模拟旧版本残留文件，再改源内容（尺寸变化保证缓存失效）强制重解包。
+        std::fs::write(cache.join("images").join("old.png"), b"stale").unwrap();
+        std::fs::create_dir_all(cache.join("olddir")).unwrap();
+        std::fs::write(cache.join("olddir").join("x.png"), b"x").unwrap();
+        let png2 = [0x89u8, b'P', b'N', b'G', 8, 8, 8, 8];
+        let zip2 = build_zip(&[
+            ("skin.ini", INI_SUBDIR.as_bytes()),
+            ("images/panel.png", &png2),
+        ]);
+        std::fs::write(ssf_skins_dir(&data).join(format!("{id}.ssf")), &zip2).unwrap();
+        let b2 = bundle_for(&data, &id).expect("重解包取用");
+        assert_eq!(b2.fp, source_fp(&zip2));
+        assert!(
+            b2.cache_dir.join("images").join("panel.png").is_file(),
+            "重解包后子目录图片仍在"
+        );
+        assert!(
+            !b2.cache_dir.join("images").join("old.png").exists(),
+            "保留子目录里的旧版本残留文件必须清掉"
+        );
+        assert!(
+            !b2.cache_dir.join("olddir").exists(),
+            "非保留目录必须整棵删除"
+        );
+        let _ = std::fs::remove_dir_all(&data);
     }
 }
