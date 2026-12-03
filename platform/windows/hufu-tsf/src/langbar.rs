@@ -4,7 +4,7 @@
 //! - 左键 → 管道 op "toggle_lang" 切换中英（与 Shift 单击同语义）
 //! - 右键 → 管道 op "settings" 打开设置页（与托盘双击同通道）
 //! - 生命周期跟随输入法：Activate 挂载、Deactivate 移除
-use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Mutex;
 use windows::core::{implement, Interface, Result, GUID, PCWSTR, VARIANT};
 use windows::Win32::Foundation::{BOOL, COLORREF, E_INVALIDARG, RECT, SIZE};
@@ -22,7 +22,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateIconIndirect, CreateWindowExW, DefWindowProcW, DestroyWindow,
     RegisterClassExW,
     SetForegroundWindow,
-    HICON, HWND_MESSAGE,
+    HICON,
     ICONINFO,
     WNDCLASSEXW,
 };
@@ -104,108 +104,25 @@ pub fn set_mode_opt(zh: bool, force: bool) -> bool {
     // 取方即刻拿到），msctf 副作用 PostMessage 到本线程常驻窗，按键
     // 处理完毕、线程回到消息循环后才执行。
     PENDING_ZH.store(zh, Ordering::Relaxed);
-    let hwnd = DEFER_HWND_T.with(|c| c.get());
-    log_diag(&format!(
-        "set_mode {old}->{zh}（排队 hwnd={hwnd:#x} force={force}）"
-    ));
-    if hwnd != 0 {
-        unsafe {
-            PostMessageW(hwnd, WM_APP_DEFER, 0, 0);
-        }
-    } else {
-        // 窗还没建（理论不会）：直接执行兜底
+    log_diag(&format!("set_mode {old}->{zh} force={force}"));
+    if !crate::langbar_defer::post(crate::langbar_defer::DEFER, true) {
         push_thread_compartment();
         notify_sink_this_thread();
     }
     true
 }
 
-// ── 延迟执行窗（每线程一个 message-only；PostMessage 后本线程消息
-// 泵空闲时执行——sink 通知与 compartment 推送都严格留在本线程套间）──
-thread_local! {
-    static DEFER_HWND_T: std::cell::Cell<isize> = const { std::cell::Cell::new(0) };
-}
-/// 【急切同步 2026-10-14】defer 窗 HWND 的进程级镜像：焦点 worker 线程
-/// （非 UI 线程，读不了 thread_local）PostMessage 用。HWND 只是句柄值，
-/// 跨线程读数值安全；PostMessage 本身线程安全。
-static DEFER_HWND_G: AtomicIsize = AtomicIsize::new(0);
 static PENDING_ZH: AtomicBool = AtomicBool::new(true);
-const WM_APP_DEFER: u32 = 0x8002;
-/// 【急切同步】焦点回执已存 CHINESE_SYNC，请 UI 线程立即应用（不再等
-/// 下一键——切窗后牌面即时对准；现场反馈 EmEditor↔cmd 切换后中英
-/// 状态显示不准的修复通道）。
-const WM_APP_MODE_SYNC: u32 = 0x8003;
-// 【Alt+修改 下线 2026-10-17】WM_APP_ALTEXEC 转交臂与 defer_hwnd()
-// 读取口已随功能整体删除。
 
-/// 焦点 worker 存好回执后调用（任意线程）：向 defer 窗投递立即应用。
-/// 窗未建（进程从未 Activate，理论不可达——worker 本就源自焦点回调）
-/// 则静默跳过，回落旧行为（下一键懒应用）。
 pub fn post_mode_sync() {
-    let h = DEFER_HWND_G.load(Ordering::Acquire);
-    if h != 0 {
-        // 用本文件既有的裸 FFI PostMessageW（L560 形态：isize 句柄）
-        unsafe {
-            let _ = PostMessageW(h, WM_APP_MODE_SYNC, 0, 0);
-        }
-    }
+    crate::langbar_defer::post(crate::langbar_defer::MODE_SYNC, false);
 }
 
-unsafe extern "system" fn defer_wnd_proc(
-    h: windows::Win32::Foundation::HWND,
-    m: u32,
-    _w: windows::Win32::Foundation::WPARAM,
-    _l: windows::Win32::Foundation::LPARAM,
-) -> windows::Win32::Foundation::LRESULT {
-    if m == WM_APP_MODE_SYNC {
-        // 本线程即首激活 UI 线程（defer 窗创建者）——与 G_SHARED 同锚，
-        // 此处取 Shared 应用中英态 + set_mode（compartment 推送留本套间）
-        crate::tsf::defer_apply_chinese_sync();
-        return windows::Win32::Foundation::LRESULT(0);
-    }
-    if m == WM_APP_DEFER {
-        let zh = PENDING_ZH.load(Ordering::Relaxed);
-        log_diag(&format!("defer 推 zh={zh}"));
-        push_thread_compartment();
-        notify_sink_this_thread();
-        return windows::Win32::Foundation::LRESULT(0);
-    }
-    unsafe { DefWindowProcW(h, m, _w, _l) }
-}
-
-/// 建（每线程一次）延迟执行窗。在 UI 线程调（install 时）。
-unsafe fn ensure_defer_window() {
-    unsafe {
-        if DEFER_HWND_T.with(|c| c.get()) != 0 {
-            return;
-        }
-        let cls: Vec<u16> = "HUFU_LB_DEFER\0".encode_utf16().collect();
-        let wc = WNDCLASSEXW {
-            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            lpfnWndProc: Some(defer_wnd_proc),
-            lpszClassName: PCWSTR(cls.as_ptr()),
-            ..Default::default()
-        };
-        let _ = RegisterClassExW(&wc);
-        let nm: Vec<u16> = "HuFu defer\0".encode_utf16().collect();
-        if let Ok(w) = CreateWindowExW(
-            windows::Win32::UI::WindowsAndMessaging::WINDOW_EX_STYLE(0),
-            PCWSTR(cls.as_ptr()),
-            PCWSTR(nm.as_ptr()),
-            windows::Win32::UI::WindowsAndMessaging::WS_POPUP,
-            0,
-            0,
-            0,
-            0,
-            HWND_MESSAGE,
-            None,
-            None,
-            None,
-        ) {
-            DEFER_HWND_T.with(|c| c.set(w.0 as isize));
-            DEFER_HWND_G.store(w.0 as isize, Ordering::Release);
-        }
-    }
+pub(super) fn apply_deferred_mode() {
+    let zh = PENDING_ZH.load(Ordering::Relaxed);
+    log_diag(&format!("defer 推 zh={zh}"));
+    push_thread_compartment();
+    notify_sink_this_thread();
 }
 
 /// 追加式诊断日志（%TEMP%\hufu-langbar.log；一行一条，带时间戳）。
@@ -242,7 +159,7 @@ thread_local! {
     /// 本线程 compartment 源（Activate 时装；thread mgr 本身实现该接口）
     static COMP_THREAD: std::cell::RefCell<Option<ITfCompartmentMgr>> =
         const { std::cell::RefCell::new(None) };
-    static COMP_COOKIE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
+    static CONVERSION_ADVICE: std::cell::RefCell<Option<(ITfSource, u32)>> = const { std::cell::RefCell::new(None) };
 }
 /// TSF client id（SetValue 需要）
 static TID: AtomicU32 = AtomicU32::new(0);
@@ -260,20 +177,7 @@ pub fn install_compartments(tm: &ITfThreadMgr, tid: u32) {
 
 /// Deactivate：摘本线程监听、清引用（全局的留着）
 pub fn uninstall_compartments() {
-    let cookie = COMP_COOKIE.with(|c| c.replace(0));
-    if cookie != 0 {
-        if let Some(cm) = COMP_THREAD.with(|c| c.borrow().clone()) {
-            if let Ok(comp) =
-                unsafe { cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) }
-            {
-                if let Ok(src) = comp.cast::<ITfSource>() {
-                    unsafe {
-                        let _ = src.UnadviseSink(cookie);
-                    }
-                }
-            }
-        }
-    }
+    unadvise_conversion();
     COMP_THREAD.with(|c| *c.borrow_mut() = None);
 }
 
@@ -341,7 +245,15 @@ unsafe fn var_i32(v: &VARIANT) -> Option<i32> {
     }
 }
 
+fn unadvise_conversion() {
+    let advice = CONVERSION_ADVICE.with(|slot| slot.borrow_mut().take());
+    if let Some((source, cookie)) = advice {
+        unsafe { let _ = source.UnadviseSink(cookie); }
+    }
+}
+
 fn advise_conversion(cm: Option<ITfCompartmentMgr>, _tid: u32) {
+    unadvise_conversion();
     let Some(cm) = cm else { return };
     unsafe {
         let Ok(comp) = cm.GetCompartment(&GUID_COMPARTMENT_KEYBOARD_INPUTMODE_CONVERSION) else {
@@ -350,20 +262,9 @@ fn advise_conversion(cm: Option<ITfCompartmentMgr>, _tid: u32) {
         let Ok(src) = comp.cast::<ITfSource>() else {
             return;
         };
-        // 【cookie 重挂防泄漏 2026-09-11】旧实现 advise 后丢弃 cookie
-        //（注释称「进程存续期常驻」）——但本函数在每次 Activate 都跑：
-        // ctfmon 重启/宿主反复激活会向同一 compartment 重复挂 sink，
-        // 旧 sink 永不摘除（泄漏+重复回调）。先 Unadvise 旧 cookie。
-        thread_local! {
-            static CONV_COOKIE: std::cell::Cell<u32> = const { std::cell::Cell::new(0) };
-        }
-        let old = CONV_COOKIE.with(|c| c.replace(0));
-        if old != 0 {
-            let _ = src.UnadviseSink(old);
-        }
         let sink: ITfCompartmentEventSink = ModeSink {}.into();
         if let Ok(cookie) = src.AdviseSink(&ITfCompartmentEventSink::IID, &sink) {
-            CONV_COOKIE.with(|c| c.set(cookie));
+            CONVERSION_ADVICE.with(|slot| *slot.borrow_mut() = Some((src, cookie)));
         }
     }
 }
@@ -483,10 +384,13 @@ impl ITfSource_Impl for HuFuLangBar_Impl {
     }
 }
 
-/// 挂载到线程的语言栏（Activate 时调用）。项实例存 thread_local：
-/// msctf 的 AddItem/RemoveItem 按对象引用操作（同一 GUID 认领）。
-pub fn install(mgr: &ITfLangBarItemMgr) -> Result<()> {
-    unsafe { ensure_defer_window() };
+pub(super) struct Registration {
+    manager: ITfLangBarItemMgr,
+    item: ITfLangBarItem,
+    mailbox: Option<crate::langbar_defer::Mailbox>,
+}
+
+pub(super) fn install(mgr: &ITfLangBarItemMgr) -> Result<Registration> {
     let item: ITfLangBarItem = HuFuLangBar::new().into();
     let r = unsafe { mgr.AddItem(&item) };
     match &r {
@@ -498,28 +402,19 @@ pub fn install(mgr: &ITfLangBarItemMgr) -> Result<()> {
         )),
     }
     r?;
-    LANGBAR_ITEM.with(|c| *c.borrow_mut() = Some(item));
+    let mailbox = crate::langbar_defer::Mailbox::new();
     // 【首挂即预热 2026-11】挂上语言栏就异步拉一次方案清单——进程
     // 刚激活还没打字时右键也能立刻看到方案（原实现要等 poll 首刷，
     // 「时有时无」的窗口期之一）。异步线程执行，install 仍零阻塞。
-    std::thread::spawn(|| refresh_schemas_cache_force());
-    Ok(())
+    crate::module_lifetime::spawn_ipc(refresh_schemas_cache_force);
+    Ok(Registration { manager: mgr.clone(), item, mailbox })
 }
 
-/// 供 tsf.rs Deactivate 使用：从线程语言栏摘除本项
-pub fn uninstall(mgr: &ITfLangBarItemMgr) {
-    LANGBAR_ITEM.with(|c| {
-        if let Some(item) = c.borrow_mut().take() {
-            unsafe {
-                let _ = mgr.RemoveItem(&item);
-            }
-        }
-    });
-}
-
-thread_local! {
-    static LANGBAR_ITEM: std::cell::RefCell<Option<ITfLangBarItem>> =
-        const { std::cell::RefCell::new(None) };
+impl Registration {
+    pub(super) fn uninstall(self) {
+        if let Some(mailbox) = self.mailbox { mailbox.close(); }
+        unsafe { let _ = self.manager.RemoveItem(&self.item); }
+    }
 }
 
 impl ITfLangBarItem_Impl for HuFuLangBar_Impl {
